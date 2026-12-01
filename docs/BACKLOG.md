@@ -21,7 +21,7 @@ Keep the product name **Socratize** for this machine deep-dive.
 
 ## Related (shipped — do not confuse with Flight Recorder)
 
-**Always-on fleet sampling** (~30s for every known Machine) feeds **Fleet → All computers** util columns, **Fleet → Live**, and Flood analytics. Top processes on each sample power metric drill-down. **Flood hub** (`/Flood`) keeps Flood-allowlist Live / Historical / Enrollment + Fleet Sims for TUFLOW; enrollment does **not** gate util sampling.
+**Always-on fleet sampling** (~30s for every known Machine) is **already built** (nav → **Flood** is gated, but sampling is not). It feeds **Fleet → All computers** util columns, **Fleet → Live** gauges, and Flood analytics (historical totals/averages/rankings, TUFLOW-oriented). Top processes on each sample power metric drill-down. **Flood hub** (`/Flood`; legacy Historical Dashboard URLs redirect in) keeps Flood-allowlist Live / Historical / Enrollment + Fleet Sims for TUFLOW; enrollment does **not** gate util sampling.
 
 That is continuous fleet telemetry, not incident ring-buffer capture.
 

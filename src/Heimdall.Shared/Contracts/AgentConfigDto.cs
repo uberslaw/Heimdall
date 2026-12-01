@@ -34,6 +34,18 @@ public sealed class AgentConfigDto
     /// </summary>
     public ClientUpdateRequestDto? PendingClientUpdate { get; init; }
 
+    /// <summary>
+    /// Pack deposit request (version for C:\Temp\Heimdall-Client-v… folder). Cleared when the agent
+    /// acks DepositClientPack.
+    /// </summary>
+    public ClientDepositRequestDto? PendingClientDeposit { get; init; }
+
+    /// <summary>
+    /// New API base URL to write into Program Files agent appsettings (http://host:5080).
+    /// Cleared when the agent acks SetApiBaseUrl. Pair with PendingCommands SetApiBaseUrl.
+    /// </summary>
+    public string? PendingApiBaseUrl { get; init; }
+
     /// <summary>When true, agent runs the always-on 30s fleet sampler (Historical Dashboard enrollment).</summary>
     public bool FleetSamplingEnabled { get; init; }
 
@@ -41,6 +53,9 @@ public sealed class AgentConfigDto
     /// Process name substrings used to detect TUFLOW (case-insensitive contains). Default: ["tuflow"].
     /// </summary>
     public List<string> FleetProcessNames { get; init; } = ["tuflow"];
+
+    /// <summary>On-demand disk usage scan (top folders + large files). Cleared when the agent reports a matching ScanId.</summary>
+    public DiskUsageScanRequestDto? PendingDiskUsageScan { get; init; }
 }
 
 public sealed class KnownAppDto

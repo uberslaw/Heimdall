@@ -3,12 +3,10 @@
 @using Heimdall.Shared.Contracts
 @{
     ViewData["Title"] = "Staff RDP";
+    ViewData["HelpFragment"] = "staff-access";
 }
 
-<div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
-    <h1 class="hd-title mb-1">Staff RDP</h1>
-    <a class="btn btn-ghost btn-sm" asp-page="/Help" asp-fragment="staff-access">Help</a>
-</div>
+<h1 class="hd-title mb-1">Staff RDP</h1>
 
 <p class="hd-sub">
     @if (Model.WindowsAuthRequired)
@@ -129,11 +127,11 @@
                             }
                         </td>
                         <td>
-                            @if (!string.IsNullOrWhiteSpace(r.ActiveUser))
+                            @if (!string.IsNullOrWhiteSpace(r.SessionUser))
                             {
                                 <span class="badge-pill @StaffAccessModel.ActiveUserBadgeClass(r.HasActiveSession, r.CurrentBooking, r.BookingIsMine)">
-                                    @UsernameDisplay.Format(r.ActiveUser)
-                                    @if (r.ActiveUserState is SessionState st)
+                                    @UsernameDisplay.Format(r.SessionUser)
+                                    @if (r.SessionState is SessionState st)
                                     {
                                         <span class="text-secondary"> · @st</span>
                                     }

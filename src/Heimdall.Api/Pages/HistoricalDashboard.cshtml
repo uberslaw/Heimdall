@@ -1,8 +1,10 @@
 @page
 @model HistoricalDashboardModel
 @using Heimdall.Api.Services
+@using Heimdall.Shared.Contracts
 @{
     ViewData["Title"] = "Historical Dashboard";
+    ViewData["HelpFragment"] = "historical-dashboard";
     var tab = Model.Tab;
     var isPartial = OpsPartial.IsPartial(ViewContext.HttpContext.Request);
     if (isPartial)
@@ -11,12 +13,9 @@
 
 @if (!isPartial)
 {
-    <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-2">
-        <div>
-            <h1 class="hd-title mb-1">Historical Dashboard</h1>
-            <p class="hd-sub mb-0">Flood TUFLOW fleet · live gauges · historical analytics</p>
-        </div>
-        <a class="hd-btn hd-btn-black" asp-page="/Help" asp-fragment="historical-dashboard">Help</a>
+    <div class="mb-2">
+        <h1 class="hd-title mb-1">Historical Dashboard</h1>
+        <p class="hd-sub mb-0">Flood TUFLOW fleet · live gauges · historical analytics</p>
     </div>
 
     <ul class="nav nav-pills gap-2 mb-3 flex-wrap">
@@ -188,16 +187,18 @@
 }
 @if (tab == "live")
 {
+    <div id="flood-live-root" data-flood-live-root data-live-only="@(Model.LiveOnly ? "1" : "0")">
     <div class="d-flex flex-wrap gap-2 align-items-end mb-3">
-        <form method="get" class="d-flex flex-wrap gap-2 align-items-end" id="live-filter-form">
+        <form method="get" class="d-flex flex-wrap gap-2 align-items-end" id="live-filter-form" action="/HistoricalDashboard" data-flood-live-filter>
             <input type="hidden" name="tab" value="live" />
+            <input type="hidden" name="partial" value="1" />
             <div>
                 <label class="form-label small mb-1" for="live-q">Search</label>
                 <input class="form-control form-control-sm" id="live-q" name="q" value="@Model.Q" placeholder="User or machine" />
             </div>
             <div>
                 <label class="form-label small mb-1" for="statusFilter">Status</label>
-                <select class="form-select form-select-sm" id="statusFilter" name="statusFilter" onchange="this.form.submit()">
+                <select class="form-select form-select-sm" id="statusFilter" name="statusFilter">
                     @if (Model.StatusFilter == "all")
                     {
                         <option value="all" selected>All</option>
@@ -222,7 +223,7 @@
                     {
                         <option value="idle">Idle</option>
                     }
-                    @if (Model.StatusFilter is "notrunning" or "not-running")
+                    @if (Model.StatusFilter is "notrunning" or "not-running" or "na" or "n/a")
                     {
                         <option value="notrunning" selected>Not Running</option>
                     }
@@ -234,14 +235,125 @@
             </div>
             <button type="submit" class="hd-btn hd-btn-silver hd-btn-sm">Apply</button>
         </form>
-        <span class="text-secondary small ms-auto" id="live-refresh-hint">Flood enrolled · auto-refresh every 30s</span>
+        <span class="hd-live-meta ms-auto align-self-center" data-live="meta"
+              data-filtered="@Model.FilteredLiveRows.Count" data-total="@Model.Enrolled.Count"
+              title="@Model.FilteredLiveRows.Count / @Model.Enrolled.Count enrolled">
+            <span data-live-meta-countdown>Live update in …</span>
+        </span>
+    </div>
+    @{
+        var lic = Model.LicenseStrip;
+        var licTitle = lic.StatusNote ?? "";
+        string LicAge()
+        {
+            if (lic.QueriedAtUtc is null) return "";
+            var sec = Math.Max(0, (int)(DateTimeOffset.UtcNow - lic.QueriedAtUtc.Value).TotalSeconds);
+            return sec < 90 ? $"{sec}s ago" : $"{sec / 60}m ago";
+        }
+        var pollDurLabel = lic.PollDurationMs >= 1000
+            ? (lic.PollDurationMs / 1000.0).ToString("0.0") + "s"
+            : lic.PollDurationMs.ToString("0") + "ms";
+        var stripTitle = string.Join(" · ", new[] { licTitle, pollDurLabel + " last poll" }.Where(s => !string.IsNullOrWhiteSpace(s)));
+        var pollIntervalSec = Math.Clamp(lic.PollIntervalSeconds <= 0 ? 60 : lic.PollIntervalSeconds, 15, 600);
+        string NextPollLabel()
+        {
+            if (lic.QueriedAtUtc is null) return "—";
+            // Interval is measured from poll start ≈ QueriedAtUtc − duration.
+            var started = lic.QueriedAtUtc.Value - TimeSpan.FromMilliseconds(Math.Max(0, lic.PollDurationMs));
+            var next = started.AddSeconds(pollIntervalSec);
+            var rem = (int)Math.Ceiling((next - DateTimeOffset.UtcNow).TotalSeconds);
+            if (rem <= 0) return "due";
+            return rem + "s";
+        }
+    }
+    <div class="hd-live-license-strip mb-2 @(lic.Enabled ? null : "is-muted")"
+         data-live="licenses"
+         data-poll-interval="@pollIntervalSec"
+         title="@stripTitle">
+        @if (!lic.Enabled)
+        {
+            <div class="hd-lic-strip" data-live-lic-body>
+                <span class="hd-lic-chip hd-lic-chip-label">CodeMeter</span>
+                <span class="hd-lic-chip is-muted">Off</span>
+            </div>
+        }
+        else if (!lic.Available)
+        {
+            <div class="hd-lic-strip" data-live-lic-body>
+                <span class="hd-lic-chip hd-lic-chip-label">CodeMeter</span>
+                <span class="hd-lic-chip hd-lic-chip-warn">Waiting for first poll…</span>
+            </div>
+        }
+        else
+        {
+            <div class="hd-lic-strip" data-live-lic-body>
+                <span class="hd-lic-chip hd-lic-chip-label">CodeMeter</span>
+                <span class="hd-lic-chip" title="HPC pool Used=/Total from CodeMeter (product 926). Separate from Classic — do not add the two products.">
+                    <span class="hd-lic-k">HPC</span>
+                    <span class="hd-lic-v">@(lic.HpcUsed is null ? "—" : lic.HpcUsed.ToString())/@lic.HpcTotal</span>
+                    @if (lic.HpcAvailable is int ha)
+                    {
+                        <span class="hd-lic-free">@ha free</span>
+                    }
+                </span>
+                <span class="hd-lic-chip" title="Classic pool Used=/Total from CodeMeter (product 920). Separate from HPC — do not add the two products.">
+                    <span class="hd-lic-k">Classic</span>
+                    <span class="hd-lic-v">@(lic.ClassicUsed is null ? "—" : lic.ClassicUsed.ToString())/@lic.ClassicTotal</span>
+                    @if (lic.ClassicAvailable is int ca)
+                    {
+                        <span class="hd-lic-free">@ca free</span>
+                    }
+                </span>
+                <span class="hd-lic-chip hd-lic-chip-meta"
+                      title="How long the last CodeMeter query took · age of that result"
+                      data-live-lic-last>
+                    <span class="hd-lic-k">Last poll</span>
+                    <span class="hd-lic-v">@pollDurLabel · @LicAge()</span>
+                </span>
+                <span class="hd-lic-chip hd-lic-chip-meta"
+                      title="Estimated time until the next CodeMeter poll starts"
+                      data-live-lic-next>
+                    <span class="hd-lic-k">Next poll</span>
+                    <span class="hd-lic-v" data-live-lic-next-val>@NextPollLabel()</span>
+                </span>
+                @if (lic.Partial)
+                {
+                    <span class="hd-lic-chip hd-lic-chip-warn" title="Some license servers failed or timed out">Partial</span>
+                }
+                @if (lic.UnmatchedEffective > 0)
+                {
+                    var outsideTitle = string.IsNullOrWhiteSpace(lic.UnmatchedDetail)
+                        ? $"Seats outside Flood enrollment: {lic.UnmatchedEffective} (max HPC/Classic per IP; not additive). CodeMeter products: HPC {lic.UnmatchedHpc} · Classic {lic.UnmatchedClassic}. Pool Used= is CodeMeter’s total and is not summed with this chip."
+                        : lic.UnmatchedDetail!;
+                    var outsideTitleAttr = outsideTitle
+                        .Replace("&", "&amp;")
+                        .Replace("\"", "&quot;")
+                        .Replace("\r", "")
+                        .Replace("\n", "&#10;");
+                    <span class="hd-lic-chip hd-lic-chip-outside"
+                          title="@Html.Raw(outsideTitleAttr)">
+                        <span class="hd-lic-k">In use by other offices</span>
+                        <span class="hd-lic-v">@lic.UnmatchedEffective</span>
+                    </span>
+                }
+            </div>
+        }
     </div>
 
+    <div data-flood-live-body>
     <div class="hd-panel hd-live-fleet-panel">
         @if (Model.Enrolled.Count == 0)
         {
             <p class="text-secondary mb-0">
-                No Flood machines enrolled. Open the <a asp-page="/Flood" asp-route-tab="enroll">Enrollment</a> tab to add hosts by hostname or IP.
+                No Flood machines enrolled.
+                @if (!Model.LiveOnly)
+                {
+                    <text>Open the <a asp-page="/Flood" asp-route-tab="enroll">Enrollment</a> tab to add hosts by hostname or IP.</text>
+                }
+                else
+                {
+                    <text>Ask a Flood admin to enroll hosts.</text>
+                }
             </p>
         }
         else
@@ -249,22 +361,54 @@
             <table class="hd-table hd-live-fleet-table hd-sortable" id="live-fleet-table">
                 <thead>
                     <tr>
-                        <th class="hd-col-host" data-sort="text">Machine</th>
-                        <th class="hd-col-user" data-sort="text">User</th>
-                        <th data-sort="text">TUFLOW</th>
-                        <th data-sort="text">Active / Idle</th>
-                        <th data-sort="num">GPU %</th>
-                        <th data-sort="num">CPU %</th>
-                        <th data-sort="num">GPU mem</th>
-                        <th data-sort="num">RAM GB</th>
-                        <th data-sort="num">Disk R MB/s</th>
-                        <th data-sort="num">Disk W MB/s</th>
-                        <th data-sort="num">Net In MB/s</th>
-                        <th data-sort="num">Net Out MB/s</th>
-                        <th data-sort="num" data-default-desc>Today runtime</th>
-                        <th data-sort="num">Today active</th>
-                        <th data-sort="num">Today GPU h</th>
-                        <th class="hd-col-checkin" data-sort="date">Last check-in</th>
+                        <th class="hd-col-host hd-th-tip" data-sort="text" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="Friendly name when set, otherwise hostname. Rose gold link; orange halo when agent is offline (no check-in in ~60 seconds). Hostname and IP show underneath when a friendly name is used. Click to sort.">Machine</th>
+                        <th class="hd-col-user hd-th-tip" data-sort="text" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="Workload user: prefer TUFLOW behaviour-run / non-ops session over a transient ops.* console fixer. Empty when no better signal exists. Click to sort.">User</th>
+                        <th class="hd-col-active hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="Detected run: HH:mm on top, dd/MM under (green = launch, red = stop — stop time stays until the next run starts). Elevated = CPU &gt; @TuflowBehaviourDefaults.CpuPercentThreshold.ToString("0")% or GPU &gt; @TuflowBehaviourDefaults.GpuPercentThreshold.ToString("0")% for @TuflowBehaviourDefaults.ConfirmIntervals samples. Otherwise Active/Idle/N/A from busy thresholds. Click to sort.">Active</th>
+                        <th class="hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="CodeMeter HPC seats matched only by this machine’s LastIp (product 926). Not by session username. Number is CodeMeter; /N appears only when the agent claim disagrees. HA servers are de-duplicated (max per IP, not sum). Click to sort.">HPC</th>
+                        <th class="hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="CodeMeter Classic seats matched only by this machine’s LastIp (product 920). Not by session username. Number is CodeMeter; /N appears only when the agent claim disagrees. Click to sort.">Classic</th>
+                        <th class="hd-th-tip" data-sort="num" data-default-desc scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="GPU utilisation from the latest ~30s sample. Can exceed 100% when Windows GPU Engine counters are summed across engines. Click to sort.">GPU %</th>
+                        <th class="hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="CPU utilisation from the latest ~30s sample. Click to sort.">CPU %</th>
+                        <th class="hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="GPU memory in use on the latest sample (auto-scaled KB/MB/GB). Click to sort.">GPU mem</th>
+                        <th class="hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="System RAM in use on the latest sample (auto-scaled KB/MB/GB). Click to sort.">RAM</th>
+                        <th class="hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="Disk read rate from the latest sample (auto-scaled KB/s–TB/s). Click to sort.">Disk R</th>
+                        <th class="hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="Disk write rate from the latest sample (auto-scaled KB/s–TB/s). Click to sort.">Disk W</th>
+                        <th class="hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="Network receive (inbound) rate from the latest sample. Click to sort.">Net Rx</th>
+                        <th class="hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="Network transmit (outbound) rate from the latest sample. Click to sort.">Net Tx</th>
+                        <th class="hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="Hours today with TUFLOW detected, from ~30s samples (sum of sample intervals while TUFLOW was running). Click to sort.">Today runtime</th>
+                        <th class="hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="Hours today counted as Active while TUFLOW was running (same busy thresholds as the Active column). Click to sort.">Today active</th>
+                        <th class="hd-th-tip" data-sort="num" scope="col"
+                            data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                            title="GPU-hours today from samples: Σ (GPU% ÷ 100 × interval hours). Can exceed wall-clock hours when GPU% is over 100. Click to sort.">Today GPU h</th>
                     </tr>
                 </thead>
                 <tbody>
@@ -274,49 +418,90 @@
                 }
                 @foreach (var r in Model.FilteredLiveRows)
                 {
-                    <tr>
-                        <td class="hd-col-host" data-sort-value="@r.Hostname">
-                            <a class="hd-live-host" asp-page="/HistoricalDashboardMachine" asp-route-id="@r.MachineId">@r.Hostname</a>
+                    var checkInUtc = r.LastSeenUtc;
+                    var offline = checkInUtc < DateTimeOffset.UtcNow.Add(-RemoteMachineService.OnlineWindow);
+                    var checkInLabel = HistoricalDashboardModel.FormatContact(checkInUtc);
+                    var liveUser = UsernameDisplay.Format(r.Username);
+                    var statusLabel = HistoricalDashboardModel.ActiveColumnLabel(r);
+                    var statusClass = HistoricalDashboardModel.ActiveColumnCssClass(r);
+                    var statusTitle = HistoricalDashboardModel.ActiveColumnTitle(r);
+                    var hasActiveStamp = HistoricalDashboardModel.TryGetActiveStamp(r, out var activeStamp);
+                    var (hpcSeats, classicSeats) = Model.LicenseSeatsFor(r);
+                    var hpcDetail = Model.LicenseSeatDetailFor(r, hpc: true);
+                    var classicDetail = Model.LicenseSeatDetailFor(r, hpc: false);
+                    var hpcMismatch = r.ClaimedHpcSeats is int ch && ch != hpcSeats;
+                    var classicMismatch = r.ClaimedClassicSeats is int cc && cc != classicSeats;
+                    <tr data-machine-id="@r.MachineId">
+                        <td class="hd-col-host" data-sort-value="@r.DisplayName" data-live="host" title="@(offline ? $"Last agent check-in: {checkInLabel} (offline)" : r.Hostname)">
+                            @if (Model.LiveOnly)
+                            {
+                                <span class="hd-live-host @(offline ? "hd-live-host-offline" : null)" data-live-host-text>@r.DisplayName</span>
+                            }
+                            else
+                            {
+                                <a class="hd-live-host @(offline ? "hd-live-host-offline" : null)"
+                                   asp-page="/HistoricalDashboardMachine"
+                                   asp-route-id="@r.MachineId"
+                                   title="@(offline ? $"Last agent check-in: {checkInLabel}" : r.Hostname)">@r.DisplayName</a>
+                            }
+                            @if (!string.IsNullOrWhiteSpace(r.FriendlyName))
+                            {
+                                <div class="hd-live-hostname text-secondary small">@r.Hostname</div>
+                            }
                             @if (!string.IsNullOrWhiteSpace(r.LastIp))
                             {
-                                <div class="hd-live-ip text-secondary small">@r.LastIp</div>
+                                <div class="hd-live-ip small">@r.LastIp</div>
                             }
                         </td>
-                        <td class="hd-col-user" data-sort-value="@UsernameDisplay.Format(r.Username)">@UsernameDisplay.FormatOrDash(r.Username)</td>
-                        <td data-sort-value="@(r.TuflowRunning ? "Y" : "N")">@(r.TuflowRunning ? "Y" : "N")</td>
-                        <td data-sort-value="@HistoricalDashboardModel.ActiveIdleLabel(r.Status)">
-                            @if (r.Status is FleetDashboardService.FleetStatus.Active or FleetDashboardService.FleetStatus.Idle)
+                        <td class="hd-col-user" data-sort-value="@liveUser" data-live="user"
+                            title="@(string.IsNullOrWhiteSpace(liveUser) ? null : liveUser)"
+                            aria-label="@(string.IsNullOrWhiteSpace(liveUser) ? null : liveUser)">@UsernameDisplay.FormatOrDash(r.Username)</td>
+                        <td class="hd-col-active" data-sort-value="@HistoricalDashboardModel.ActiveColumnSortValue(r)" data-live="status">
+                            @if (hasActiveStamp)
                             {
-                                <span class="badge-pill @HistoricalDashboardModel.StatusBadgeClass(r.Status)">
-                                    @HistoricalDashboardModel.ActiveIdleLabel(r.Status)
+                                <span class="hd-active-stamp hd-status-text @activeStamp.CssClass" title="@statusTitle">
+                                    <span class="hd-active-stamp-time">@activeStamp.Time</span>
+                                    <span class="hd-active-stamp-date">@activeStamp.Date</span>
                                 </span>
+                            }
+                            else if (statusLabel == "N/A")
+                            {
+                                <span class="text-secondary" title="@statusTitle">N/A</span>
+                            }
+                            else if (statusLabel != "—")
+                            {
+                                <span class="hd-status-text @statusClass" title="@statusTitle">@statusLabel</span>
                             }
                             else
                             {
                                 <span class="text-secondary">—</span>
                             }
                         </td>
-                        <td data-sort-value="@(r.GpuPercent ?? -1)">@HistoricalDashboardModel.FormatGauge(r.GpuPercent)</td>
-                        <td data-sort-value="@(r.CpuPercent ?? -1)">@HistoricalDashboardModel.FormatGauge(r.CpuPercent)</td>
-                        <td data-sort-value="@(r.GpuMemoryUsedMb ?? -1)">@HistoricalDashboardModel.FormatMb(r.GpuMemoryUsedMb)</td>
-                        <td data-sort-value="@(r.RamUsedMb ?? -1)">@HistoricalDashboardModel.FormatRamGb(r.RamUsedMb)</td>
-                        <td data-sort-value="@(r.DiskReadMBps ?? -1)">@HistoricalDashboardModel.FormatMBps(r.DiskReadMBps)</td>
-                        <td data-sort-value="@(r.DiskWriteMBps ?? -1)">@HistoricalDashboardModel.FormatMBps(r.DiskWriteMBps)</td>
-                        <td data-sort-value="@(r.NetworkInMBps ?? -1)">@HistoricalDashboardModel.FormatMBps(r.NetworkInMBps)</td>
-                        <td data-sort-value="@(r.NetworkOutMBps ?? -1)">@HistoricalDashboardModel.FormatMBps(r.NetworkOutMBps)</td>
-                        <td data-sort-value="@r.TodayRuntimeHours">@HistoricalDashboardModel.FormatHours(r.TodayRuntimeHours) h</td>
-                        <td data-sort-value="@r.TodayActiveHours">@HistoricalDashboardModel.FormatHours(r.TodayActiveHours) h</td>
-                        <td data-sort-value="@r.TodayGpuHours">@HistoricalDashboardModel.FormatHours(r.TodayGpuHours)</td>
-                        <td data-sort-value="@(r.LastSampleUtc?.ToUnixTimeSeconds() ?? 0)">
-                            @HistoricalDashboardModel.FormatContact(r.LastSampleUtc ?? r.LastSeenUtc)
-                        </td>
+                        <td class="hd-live-metric@(hpcMismatch ? " hd-lic-cell-warn" : null)" data-sort-value="@hpcSeats" data-live="hpc"
+                            title="@HistoricalDashboardModel.FormatLicenseProductCellTitle(hpcSeats, hpcDetail, r.ClaimedHpcSeats, r.TuflowClaimDetail, hpc: true)">@Html.Raw(HistoricalDashboardModel.FormatLicenseCellHtml(hpcSeats, r.ClaimedHpcSeats, hpcMismatch))</td>
+                        <td class="hd-live-metric@(classicMismatch ? " hd-lic-cell-warn" : null)" data-sort-value="@classicSeats" data-live="classic"
+                            title="@HistoricalDashboardModel.FormatLicenseProductCellTitle(classicSeats, classicDetail, r.ClaimedClassicSeats, r.TuflowClaimDetail, hpc: false)">@Html.Raw(HistoricalDashboardModel.FormatLicenseCellHtml(classicSeats, r.ClaimedClassicSeats, classicMismatch))</td>
+                        <td class="hd-live-metric" data-sort-value="@(r.GpuPercent ?? -1)" data-live="gpu">@HistoricalDashboardModel.FormatGauge(r.GpuPercent)</td>
+                        <td class="hd-live-metric" data-sort-value="@(r.CpuPercent ?? -1)" data-live="cpu">@HistoricalDashboardModel.FormatGauge(r.CpuPercent)</td>
+                        <td class="hd-live-metric" data-sort-value="@(r.GpuMemoryUsedMb ?? -1)" data-live="gpumem">@HistoricalDashboardModel.FormatDataFromMb(r.GpuMemoryUsedMb)</td>
+                        <td class="hd-live-metric" data-sort-value="@(r.RamUsedMb ?? -1)" data-live="ram">@HistoricalDashboardModel.FormatDataFromMb(r.RamUsedMb)</td>
+                        <td class="hd-live-metric" data-sort-value="@(r.DiskReadMBps ?? -1)" data-live="diskr">@HistoricalDashboardModel.FormatDataRateFromMBps(r.DiskReadMBps)</td>
+                        <td class="hd-live-metric" data-sort-value="@(r.DiskWriteMBps ?? -1)" data-live="diskw">@HistoricalDashboardModel.FormatDataRateFromMBps(r.DiskWriteMBps)</td>
+                        <td class="hd-live-metric" data-sort-value="@(r.NetworkInMBps ?? -1)" data-live="netin">@HistoricalDashboardModel.FormatDataRateFromMBps(r.NetworkInMBps)</td>
+                        <td class="hd-live-metric" data-sort-value="@(r.NetworkOutMBps ?? -1)" data-live="netout">@HistoricalDashboardModel.FormatDataRateFromMBps(r.NetworkOutMBps)</td>
+                        <td class="hd-live-metric" data-sort-value="@r.TodayRuntimeHours" data-live="runtime">@(HistoricalDashboardModel.FormatHours(r.TodayRuntimeHours) + "\u00A0h")</td>
+                        <td class="hd-live-metric" data-sort-value="@r.TodayActiveHours" data-live="activeh">@(HistoricalDashboardModel.FormatHours(r.TodayActiveHours) + "\u00A0h")</td>
+                        <td class="hd-live-metric" data-sort-value="@r.TodayGpuHours" data-live="gpuh">@(HistoricalDashboardModel.FormatHours(r.TodayGpuHours) + "\u00A0h")</td>
                     </tr>
                 }
                 </tbody>
             </table>
         }
     </div>
-
+    </div>
+    </div>
+    <script src="~/js/hd-gpu-run-chart.js" asp-append-version="true"></script>
+    <script src="~/js/hd-flood-live.js" asp-append-version="true"></script>
 }
 
 @if (tab == "historical")
@@ -613,10 +798,31 @@
 }
 
 <script src="~/js/hd-table.js" asp-append-version="true"></script>
-<script src="~/js/hd-live-refresh.js" asp-append-version="true"></script>
 <script>
+(() => {
+  const root = document.querySelector('[data-flood-live-root]');
+  if (!root) {
     if (window.HeimdallTable) {
-        HeimdallTable.initSort(document);
-        HeimdallTable.initTextFilter(document);
+      HeimdallTable.initSort(document);
+      HeimdallTable.initTextFilter(document);
     }
+    return;
+  }
+  function initHeaderTooltips(scope) {
+    if (!window.bootstrap?.Tooltip) return;
+    (scope || root).querySelectorAll('.hd-live-fleet-table thead th[data-bs-toggle="tooltip"]').forEach((el) => {
+      bootstrap.Tooltip.getOrCreateInstance(el, {
+        container: 'body',
+        trigger: 'hover focus',
+        delay: { show: 150, hide: 50 }
+      });
+    });
+  }
+  if (window.HeimdallTable) {
+    HeimdallTable.initSort(root);
+    HeimdallTable.initTextFilter(root);
+  }
+  initHeaderTooltips(root);
+  if (window.HeimdallFloodLive) window.HeimdallFloodLive.init(root);
+})();
 </script>

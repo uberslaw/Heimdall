@@ -7,13 +7,18 @@ REM Requires: .NET 10 SDK on THIS machine. Target PCs need no SDK (self-containe
 REM
 REM Output:
 REM   dist\Heimdall-Client\
-REM     Install.lnk          ← only entry clients need
+REM     Install.lnk          ← only entry clients need for install
+REM     Set-ApiUrl.lnk       ← repoint agent ApiBaseUrl (IP in .cmd)
 REM     Install.cmd / wizard scripts
 REM     payload\             (published Heimdall.Agent.exe + deps)
 REM   dist\heimdall-client.zip  (optional, if tar available)
 REM
 REM Stage markers (parsed by API Client Version pack UI):
 REM   HEIMDALL_PACK_STAGE=N/5 label
+REM
+REM Optional bake (set by Launch Control PackCollector, or manually):
+REM   HEIMDALL_PACK_API_URL=http://host:5080
+REM   HEIMDALL_PACK_FORCE_API_URL=1   (silent Deploy overwrites agent URL; default off)
 
 cd /d "%~dp0.."
 set "ROOT=%CD%"
@@ -75,14 +80,44 @@ REM Resolve next simple integer productVersion BEFORE wiping OUT (reads prior VE
 REM Bump is independent of source fingerprint — every pack advances N+1 unless ForceVersion is set.
 REM Override: set HEIMDALL_CLIENT_PRODUCT_VERSION=N. Floor: HEIMDALL_PUBLISHED_CLIENT_VERSION from API.
 set "CLIENT_VER="
-if defined HEIMDALL_CLIENT_PRODUCT_VERSION if not "%HEIMDALL_CLIENT_PRODUCT_VERSION%"=="" (
-  set "CLIENT_VER=%HEIMDALL_CLIENT_PRODUCT_VERSION%"
-  echo [*] Using HEIMDALL_CLIENT_PRODUCT_VERSION=%CLIENT_VER%
-) else (
-  for /f "usebackq delims=" %%V in (`powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\Resolve-ClientPackVersion.ps1" -RepoRoot "%ROOT%" -PackFolder "%OUT%"`) do set "CLIENT_VER=%%V"
+set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%PS%" set "PS=powershell.exe"
+set "VER_FILE=%TEMP%\heimdall-client-ver.txt"
+if exist "%VER_FILE%" del /F /Q "%VER_FILE%" >nul 2>&1
+
+if defined HEIMDALL_CLIENT_PRODUCT_VERSION (
+  if not "%HEIMDALL_CLIENT_PRODUCT_VERSION%"=="" (
+    set "CLIENT_VER=%HEIMDALL_CLIENT_PRODUCT_VERSION%"
+    echo [*] Using HEIMDALL_CLIENT_PRODUCT_VERSION=%CLIENT_VER%
+    goto have_client_ver
+  )
 )
+
+echo [*] Resolving next productVersion via Resolve-ClientPackVersion.ps1...
+"%PS%" -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\Resolve-ClientPackVersion.ps1" -RepoRoot "%ROOT%" -PackFolder "%OUT%" >"%VER_FILE%" 2>"%VER_FILE%.err"
+if errorlevel 1 (
+  echo [ERROR] Resolve-ClientPackVersion.ps1 failed.
+  echo        PS=%PS%
+  echo        Repo=%ROOT%
+  if exist "%VER_FILE%.err" type "%VER_FILE%.err"
+  goto fail
+)
+if not exist "%VER_FILE%" (
+  echo [ERROR] Version file not written: %VER_FILE%
+  goto fail
+)
+set /p CLIENT_VER=<"%VER_FILE%"
+del /F /Q "%VER_FILE%" >nul 2>&1
+if exist "%VER_FILE%.err" del /F /Q "%VER_FILE%.err" >nul 2>&1
+
+:have_client_ver
 if not defined CLIENT_VER (
   echo [ERROR] Could not resolve client productVersion
+  goto fail
+)
+for /f "tokens=* delims= " %%A in ("%CLIENT_VER%") do set "CLIENT_VER=%%A"
+if "%CLIENT_VER%"=="" (
+  echo [ERROR] Could not resolve client productVersion ^(empty^)
   goto fail
 )
 echo [*] Client productVersion for this pack: %CLIENT_VER%
@@ -158,24 +193,52 @@ copy /Y "%ROOT%\scripts\Install-Client.ps1" "%OUT%\Install-Client.ps1" >nul
 copy /Y "%ROOT%\scripts\Heimdall-VersionCompare.ps1" "%OUT%\Heimdall-VersionCompare.ps1" >nul
 copy /Y "%ROOT%\scripts\Heimdall-CollectorInstall.ps1" "%OUT%\Heimdall-CollectorInstall.ps1" >nul
 copy /Y "%ROOT%\scripts\Install-WorkstationCollector.cmd" "%OUT%\Install-WorkstationCollector.cmd" >nul
+copy /Y "%ROOT%\scripts\Install-WorkstationCollector.ps1" "%OUT%\Install-WorkstationCollector.ps1" >nul
+if not exist "%OUT%\Install-WorkstationCollector.ps1" (
+  echo [ERROR] Failed to copy Install-WorkstationCollector.ps1 into pack
+  goto fail
+)
+copy /Y "%ROOT%\scripts\Heimdall-AgentHeal.ps1" "%OUT%\Heimdall-AgentHeal.ps1" >nul
+if not exist "%OUT%\Heimdall-AgentHeal.ps1" (
+  echo [ERROR] Failed to copy Heimdall-AgentHeal.ps1 into pack
+  goto fail
+)
+copy /Y "%ROOT%\scripts\Set-HeimdallAgentApiBaseUrl.cmd" "%OUT%\Set-HeimdallAgentApiBaseUrl.cmd" >nul
+copy /Y "%ROOT%\scripts\Set-HeimdallAgentApiBaseUrl.ps1" "%OUT%\Set-HeimdallAgentApiBaseUrl.ps1" >nul
+if not exist "%OUT%\Set-HeimdallAgentApiBaseUrl.ps1" (
+  echo [ERROR] Failed to copy Set-HeimdallAgentApiBaseUrl.ps1 into pack
+  goto fail
+)
+echo [*] Baking optional pack API URL (Write-PackApiUrl.ps1)...
+"%PS%" -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\Write-PackApiUrl.ps1" -PackFolder "%OUT%"
+if errorlevel 1 (
+  echo [ERROR] Write-PackApiUrl.ps1 failed
+  goto fail
+)
 copy /Y "%ROOT%\scripts\Heimdall-Setup.cmd" "%OUT%\Heimdall-Setup.cmd" >nul
 copy /Y "%ROOT%\scripts\Heimdall-LaunchControl.cmd" "%OUT%\Heimdall-LaunchControl.cmd" >nul
 copy /Y "%ROOT%\scripts\Heimdall-LaunchControl.ps1" "%OUT%\Heimdall-LaunchControl.ps1" >nul
+copy /Y "%ROOT%\scripts\Heimdall-LaunchRdp.vbs" "%OUT%\Heimdall-LaunchRdp.vbs" >nul
+copy /Y "%ROOT%\scripts\Register-HeimdallRdp.cmd" "%OUT%\Register-HeimdallRdp.cmd" >nul
 copy /Y "%ROOT%\docs\portable-client\README.md" "%OUT%\README.md" >nul
 copy /Y "%ROOT%\docs\portable-client\FILES.md" "%OUT%\FILES.md" >nul
 
 if exist "%ROOT%\assets\heimdall.ico" (
   copy /Y "%ROOT%\assets\heimdall.ico" "%OUT%\heimdall.ico" >nul
   echo [*] Creating helmet-icon shortcuts in package...
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\New-HeimdallShortcut.ps1" -ShortcutPath "%OUT%\Install.lnk" -TargetPath "%OUT%\Install.cmd" -IconPath "%OUT%\heimdall.ico" -WorkingDirectory "%OUT%" -Description "Install Heimdall Agent on this PC"
+  "%PS%" -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\New-HeimdallShortcut.ps1" -ShortcutPath "%OUT%\Install.lnk" -TargetPath "%OUT%\Install.cmd" -IconPath "%OUT%\heimdall.ico" -WorkingDirectory "%OUT%" -Description "Install Heimdall Agent on this PC"
   if errorlevel 1 (
     echo [WARN] Could not create Install.lnk — use Install.cmd instead.
   )
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\New-HeimdallShortcut.ps1" -ShortcutPath "%OUT%\Heimdall-Setup.lnk" -TargetPath "%OUT%\Heimdall-Setup.cmd" -IconPath "%OUT%\heimdall.ico" -WorkingDirectory "%OUT%" -Description "Heimdall Setup (advanced)"
+  "%PS%" -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\New-HeimdallShortcut.ps1" -ShortcutPath "%OUT%\Heimdall-Setup.lnk" -TargetPath "%OUT%\Heimdall-Setup.cmd" -IconPath "%OUT%\heimdall.ico" -WorkingDirectory "%OUT%" -Description "Heimdall Setup (advanced)"
   if errorlevel 1 (
     echo [WARN] Could not create Heimdall-Setup.lnk — use Heimdall-Setup.cmd instead.
   )
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\New-HeimdallShortcut.ps1" -ShortcutPath "%OUT%\Heimdall-LaunchControl.lnk" -TargetPath "%OUT%\Heimdall-Setup.cmd" -IconPath "%OUT%\heimdall.ico" -WorkingDirectory "%OUT%" -Description "Heimdall Setup (advanced)"
+  "%PS%" -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\New-HeimdallShortcut.ps1" -ShortcutPath "%OUT%\Heimdall-LaunchControl.lnk" -TargetPath "%OUT%\Heimdall-Setup.cmd" -IconPath "%OUT%\heimdall.ico" -WorkingDirectory "%OUT%" -Description "Heimdall Setup (advanced)"
+  "%PS%" -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\New-HeimdallShortcut.ps1" -ShortcutPath "%OUT%\Set-ApiUrl.lnk" -TargetPath "%OUT%\Set-HeimdallAgentApiBaseUrl.cmd" -IconPath "%OUT%\heimdall.ico" -WorkingDirectory "%OUT%" -Description "Point HeimdallAgent at the API IP in Set-HeimdallAgentApiBaseUrl.cmd"
+  if errorlevel 1 (
+    echo [WARN] Could not create Set-ApiUrl.lnk - use Set-HeimdallAgentApiBaseUrl.cmd instead.
+  )
 ) else (
   echo [WARN] assets\heimdall.ico missing — pack will not include helmet icon shortcuts.
 )
@@ -207,7 +270,7 @@ echo [*] Writing VERSION.json + PACKED.txt (productVersion=%CLIENT_VER%)...
 ) > "%OUT%\PACKED.txt"
 
 echo [*] Writing MANIFEST.sha256 + sourceFingerprint...
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\Write-ClientPackManifest.ps1" -RepoRoot "%ROOT%" -PackFolder "%OUT%"
+"%PS%" -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\scripts\Write-ClientPackManifest.ps1" -RepoRoot "%ROOT%" -PackFolder "%OUT%"
 if errorlevel 1 (
   echo [ERROR] Write-ClientPackManifest.ps1 failed
   goto fail
@@ -242,6 +305,15 @@ echo   %OUT%
 echo.
 echo On each client PC, double-click:
 echo   Install.lnk
+echo.
+echo To repoint an already-installed agent at a new API IP:
+echo   Set-ApiUrl.lnk  (edit API_IP in Set-HeimdallAgentApiBaseUrl.cmd first)
+echo.
+if exist "%OUT%\pack-api.json" (
+  echo Pack API bake: see pack-api.json ^(forceOnUpdate controls silent Deploy^)
+) else (
+  echo Pack API bake: none ^(blank^) — updates keep existing agent ApiBaseUrl
+)
 echo.
 echo Pack again only when the agent changes.
 echo.

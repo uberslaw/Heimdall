@@ -6,7 +6,16 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Heimdall.Api.Services;
 
-public class IngestService(HeimdallDbContext db, AppListService appLists, ProcessCatalogService catalog, IConfiguration configuration, RemoteMachineService remoteMachines, TuflowRunService tuflowRuns, ClientUpdateService clientUpdates)
+public class IngestService(
+    HeimdallDbContext db,
+    AppListService appLists,
+    ProcessCatalogService catalog,
+    SpecReviewService specReview,
+    IConfiguration configuration,
+    RemoteMachineService remoteMachines,
+    TuflowRunService tuflowRuns,
+    ClientUpdateService clientUpdates,
+    ILogger<IngestService> logger)
 {
     public async Task IngestAsync(IngestBatchDto batch, CancellationToken ct)
     {
@@ -25,6 +34,12 @@ public class IngestService(HeimdallDbContext db, AppListService appLists, Proces
             await UpsertSessionAsync(machine, session, ct);
         }
 
+        // Agent session snapshots are complete for the host: any open DB row whose EventId was
+        // not in this batch is an orphan (agent restart / new EventId) — close it so util and
+        // Status cannot treat it as live Active forever.
+        if (machine is not null && batch.Sessions.Count > 0)
+            await CloseOrphanOpenSessionsAsync(machine, batch.Sessions, ct);
+
         foreach (var run in batch.ProcessRuns)
         {
             machine ??= await EnsureMachineAsync(run.Hostname, ct);
@@ -39,6 +54,24 @@ public class IngestService(HeimdallDbContext db, AppListService appLists, Proces
                     .Select(r => new ProcessCatalogService.CatalogItem(
                         r.ProcessName, r.ExecutablePath, null)),
                 machine.Hostname, "agent ingest", ct);
+        }
+
+        if (batch.DiskUsageScanProgress is not null)
+        {
+            machine ??= batch.Heartbeat is not null
+                ? await db.Machines.FirstOrDefaultAsync(m => m.Hostname == batch.Heartbeat.Hostname, ct)
+                : null;
+            if (machine is not null)
+                await ApplyDiskUsageScanProgressCoreAsync(machine, batch.DiskUsageScanProgress, ct);
+        }
+
+        if (batch.DiskUsageScan is not null)
+        {
+            machine ??= batch.Heartbeat is not null
+                ? await db.Machines.FirstOrDefaultAsync(m => m.Hostname == batch.Heartbeat.Hostname, ct)
+                : null;
+            if (machine is not null)
+                await ApplyDiskUsageScanAsync(machine, batch.DiskUsageScan, ct);
         }
 
         if (batch.DiscoveredProcesses.Count > 0)
@@ -56,6 +89,23 @@ public class IngestService(HeimdallDbContext db, AppListService appLists, Proces
                 machine.InventoryCollectedUtc = DateTimeOffset.UtcNow;
                 await db.SaveChangesAsync(ct);
                 await appLists.AnalyzeMachineAsync(machine.Hostname, eligibleInventory, requestAgentInventoryIfEmpty: false, ct);
+                // Spec review must not fail the whole ingest: agents treat HTTP 500 as offline queue,
+                // then replay older heartbeats and rewind LastSeenUtc (Live orange halo) while fleet
+                // snapshots keep succeeding (User column still looks connected).
+                try
+                {
+                    await specReview.ProcessSightingsAsync(
+                        machine.Hostname,
+                        eligibleInventory.Select(p => new ProcessCatalogService.CatalogItem(
+                            p.ProcessName, p.ExecutablePath, p.DisplayName)),
+                        ct);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(ex,
+                        "Spec review sightings failed for {Hostname} after inventory ingest; heartbeat/sessions already saved",
+                        machine.Hostname);
+                }
                 return;
             }
         }
@@ -90,10 +140,17 @@ public class IngestService(HeimdallDbContext db, AppListService appLists, Proces
             db.Machines.Add(machine);
         }
 
-        machine.LastSeenUtc = heartbeat.TimestampUtc;
+        // Never rewind LastSeenUtc: offline-queue replays carry older TimestampUtc and used to mark
+        // healthy agents offline on Live after a later successful check-in.
+        var fresherOrEqual = isNew || heartbeat.TimestampUtc >= machine.LastSeenUtc;
+        if (fresherOrEqual)
+        {
+            machine.LastSeenUtc = heartbeat.TimestampUtc;
+            if (!string.IsNullOrWhiteSpace(heartbeat.AgentVersion))
+                machine.AgentVersion = heartbeat.AgentVersion;
+        }
         machine.IsInUse = heartbeat.IsInUse;
         machine.OsVersion = heartbeat.OsVersion ?? machine.OsVersion;
-        machine.AgentVersion = heartbeat.AgentVersion;
         if (!string.IsNullOrWhiteSpace(heartbeat.MachineGroup))
             MachineHierarchy.ApplyToMachine(machine, heartbeat.MachineGroup);
         else
@@ -241,8 +298,19 @@ public class IngestService(HeimdallDbContext db, AppListService appLists, Proces
             machine.HardwareModel = heartbeat.HardwareModel.Trim();
         if (string.IsNullOrWhiteSpace(machine.HardwareCpu) && !string.IsNullOrWhiteSpace(heartbeat.HardwareCpu))
             machine.HardwareCpu = heartbeat.HardwareCpu.Trim();
-        if (string.IsNullOrWhiteSpace(machine.HardwareGpu) && !string.IsNullOrWhiteSpace(heartbeat.HardwareGpu))
-            machine.HardwareGpu = heartbeat.HardwareGpu.Trim();
+
+        // GPU: fill blank from heartbeat, then scrub stubs / redundant Intel iGPU on stored value
+        // so older agents and fill-once rows converge without a full inventory overwrite.
+        var gpuFromAgent = GpuInventoryFilter.Normalize(heartbeat.HardwareGpu);
+        if (string.IsNullOrWhiteSpace(machine.HardwareGpu) && gpuFromAgent is not null)
+            machine.HardwareGpu = gpuFromAgent;
+        else if (!string.IsNullOrWhiteSpace(machine.HardwareGpu))
+        {
+            var scrubbed = GpuInventoryFilter.Normalize(machine.HardwareGpu);
+            if (!string.Equals(machine.HardwareGpu, scrubbed, StringComparison.Ordinal))
+                machine.HardwareGpu = scrubbed;
+        }
+
         if (machine.HardwareRamGb is null && heartbeat.HardwareRamGb is > 0)
             machine.HardwareRamGb = heartbeat.HardwareRamGb;
         if (machine.HardwareDiskGb is null && heartbeat.HardwareDiskGb is > 0)
@@ -258,6 +326,67 @@ public class IngestService(HeimdallDbContext db, AppListService appLists, Proces
 
     private static string? NullIfEmpty(string? s) =>
         string.IsNullOrWhiteSpace(s) ? null : s.Trim();
+
+    public async Task ApplyDiskUsageScanProgressAsync(string hostname, DiskUsageScanProgressDto progress, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(hostname) || string.IsNullOrWhiteSpace(progress.ScanId))
+            return;
+
+        var machine = await db.Machines.FirstOrDefaultAsync(m => m.Hostname == hostname, ct);
+        if (machine is null)
+            return;
+
+        await ApplyDiskUsageScanProgressCoreAsync(machine, progress, ct);
+    }
+
+    private async Task ApplyDiskUsageScanProgressCoreAsync(Machine machine, DiskUsageScanProgressDto progress, CancellationToken ct)
+    {
+        // Ignore progress for a scan that is no longer pending (stale agent).
+        if (!string.IsNullOrWhiteSpace(machine.PendingDiskUsageScanJson))
+        {
+            try
+            {
+                var pending = JsonSerializer.Deserialize<DiskUsageScanRequestDto>(machine.PendingDiskUsageScanJson);
+                if (pending is not null
+                    && !string.Equals(pending.ScanId, progress.ScanId, StringComparison.OrdinalIgnoreCase))
+                    return;
+            }
+            catch
+            {
+                /* still store progress */
+            }
+        }
+
+        machine.DiskUsageScanProgressJson = JsonSerializer.Serialize(progress);
+        await db.SaveChangesAsync(ct);
+    }
+
+    private async Task ApplyDiskUsageScanAsync(Machine machine, DiskUsageScanResultDto scan, CancellationToken ct)
+    {
+        machine.DiskUsageScanJson = JsonSerializer.Serialize(scan);
+        machine.DiskUsageScanUtc = scan.CompletedUtc == default ? DateTimeOffset.UtcNow : scan.CompletedUtc;
+        machine.DiskUsageScanProgressJson = null;
+
+        // Clear matching pending request so the agent stops re-queuing.
+        if (!string.IsNullOrWhiteSpace(machine.PendingDiskUsageScanJson))
+        {
+            try
+            {
+                var pending = JsonSerializer.Deserialize<DiskUsageScanRequestDto>(machine.PendingDiskUsageScanJson);
+                if (pending is not null
+                    && string.Equals(pending.ScanId, scan.ScanId, StringComparison.OrdinalIgnoreCase))
+                {
+                    machine.PendingDiskUsageScanJson = null;
+                }
+            }
+            catch
+            {
+                machine.PendingDiskUsageScanJson = null;
+            }
+        }
+
+        await db.SaveChangesAsync(ct);
+    }
 
     private async Task<Machine> EnsureMachineAsync(string hostname, CancellationToken ct)
     {
@@ -282,6 +411,22 @@ public class IngestService(HeimdallDbContext db, AppListService appLists, Proces
         return machine;
     }
 
+    private async Task CloseOrphanOpenSessionsAsync(
+        Machine machine,
+        IReadOnlyList<SessionEventDto> batchSessions,
+        CancellationToken ct)
+    {
+        var seen = batchSessions.Select(s => s.EventId).ToHashSet(StringComparer.Ordinal);
+        var open = await db.Sessions
+            .Where(s => s.MachineId == machine.Id && s.State != SessionState.Ended)
+            .ToListAsync(ct);
+        foreach (var orphan in open.Where(s => !seen.Contains(s.ExternalEventId)))
+        {
+            orphan.State = SessionState.Ended;
+            orphan.EndedAtUtc ??= orphan.LastObservedUtc;
+        }
+    }
+
     private async Task UpsertSessionAsync(Machine machine, SessionEventDto dto, CancellationToken ct)
     {
         var username = WindowsAccountEncoding.RepairAccountField(dto.Username) ?? dto.Username;
@@ -294,6 +439,9 @@ public class IngestService(HeimdallDbContext db, AppListService appLists, Proces
             ?? db.Sessions.Local.FirstOrDefault(s => s.ExternalEventId == dto.EventId);
         if (existing is null)
         {
+            var sessionType = CoerceSessionType(
+                dto.SessionType, clientName, dto.ClientAddress,
+                previous: null, dto.ActiveSeconds, dto.DisconnectedSeconds);
             existing = new UserSession
             {
                 ExternalEventId = dto.EventId,
@@ -301,7 +449,7 @@ public class IngestService(HeimdallDbContext db, AppListService appLists, Proces
                 SessionId = dto.SessionId,
                 Username = username,
                 Domain = domain,
-                SessionType = CoerceSessionType(dto.SessionType, clientName, dto.ClientAddress),
+                SessionType = sessionType,
                 State = dto.State,
                 StartedAtUtc = dto.StartedAtUtc ?? dto.ObservedAtUtc,
                 EndedAtUtc = dto.EndedAtUtc,
@@ -315,6 +463,7 @@ public class IngestService(HeimdallDbContext db, AppListService appLists, Proces
                 InboundRdpActiveSeconds = dto.InboundRdpActiveSeconds,
                 InboundRdpDisconnectedSeconds = dto.InboundRdpDisconnectedSeconds
             };
+            RemapLocalBucketsToInboundRdp(existing);
             db.Sessions.Add(existing);
             return;
         }
@@ -339,27 +488,59 @@ public class IngestService(HeimdallDbContext db, AppListService appLists, Proces
             existing.Domain = domain ?? existing.Domain;
         }
 
-        // Agents that still clear SessionType on disconnect keep republishing Local; coerce from fingerprint.
+        // Agents that still clear SessionType on disconnect keep republishing Local; coerce from
+        // fingerprint, prior RDP classify, or orphaned-disconnect pattern (never Active + disc time).
         existing.SessionType = CoerceSessionType(
-            dto.SessionType, existing.ClientName, existing.ClientAddress);
+            dto.SessionType, existing.ClientName, existing.ClientAddress,
+            existing.SessionType, existing.ActiveSeconds, existing.DisconnectedSeconds);
+        RemapLocalBucketsToInboundRdp(existing);
     }
 
     /// <summary>
     /// Agents may report Local after WTS clears client fields on disconnect while ClientName/Address remain.
+    /// Also treats orphaned disconnects (never Active while tracked, empty client) as inbound RDP, and never
+    /// downgrades a prior RDP classify when an older agent republishes Local.
     /// </summary>
-    private static SessionType CoerceSessionType(SessionType reported, string? clientName, string? clientAddress)
+    private static SessionType CoerceSessionType(
+        SessionType reported,
+        string? clientName,
+        string? clientAddress,
+        SessionType? previous = null,
+        long activeSeconds = 0,
+        long disconnectedSeconds = 0)
     {
-        if (reported == SessionType.Rdp)
+        if (reported == SessionType.Rdp || previous == SessionType.Rdp)
             return SessionType.Rdp;
 
         if (!string.IsNullOrWhiteSpace(clientName))
             return SessionType.Rdp;
 
-        if (string.IsNullOrWhiteSpace(clientAddress))
-            return reported;
+        if (!string.IsNullOrWhiteSpace(clientAddress))
+        {
+            var addr = clientAddress.Trim();
+            if (addr is not ("0.0.0.0" or "::" or "::1"))
+                return SessionType.Rdp;
+        }
 
-        var addr = clientAddress.Trim();
-        return addr is "0.0.0.0" or "::" or "::1" ? reported : SessionType.Rdp;
+        // Orphaned disconnect: first seen after WTS wiped protocol/client (rack RDP-to-console).
+        if (activeSeconds == 0 && disconnectedSeconds > 0)
+            return SessionType.Rdp;
+
+        return reported;
+    }
+
+    /// <summary>When SessionType is RDP, fold any Local time buckets into Inbound RDP (legacy/misclass agents).</summary>
+    private static void RemapLocalBucketsToInboundRdp(UserSession session)
+    {
+        if (session.SessionType != SessionType.Rdp)
+            return;
+        if (session.LocalActiveSeconds == 0 && session.LocalDisconnectedSeconds == 0)
+            return;
+
+        session.InboundRdpActiveSeconds += session.LocalActiveSeconds;
+        session.InboundRdpDisconnectedSeconds += session.LocalDisconnectedSeconds;
+        session.LocalActiveSeconds = 0;
+        session.LocalDisconnectedSeconds = 0;
     }
 
     private async Task UpsertProcessRunAsync(Machine machine, ProcessRunDto dto, CancellationToken ct)
@@ -448,12 +629,8 @@ public class ConfigService(HeimdallDbContext db)
             exclude = DeserializeList(primary.ExcludeProcessesJson);
         }
 
-        var knownApps = await db.KnownApps.AsNoTracking().Where(a => a.EnabledByDefault).ToListAsync(ct);
-        foreach (var app in knownApps)
-        {
-            if (!include.Contains(app.ProcessName, StringComparer.OrdinalIgnoreCase))
-                include.Add(app.ProcessName);
-        }
+        // KnownApps no longer feed agent include lists — App lists (assignments / team links /
+        // machine overrides) are the only supported apply/ignore tracking source for apps.
 
         // Merge processes from AppLists assigned to scopes matching this host.
         // Pending analysis proposals are NOT included until approved.
@@ -574,28 +751,43 @@ public class ConfigService(HeimdallDbContext db)
         return new AgentConfigDto
         {
             ConfigVersion = primary.Id * 1000 + primary.SampleIntervalSeconds + include.Count + thresholds.Count + pauseDtos.Count
-                + (fleetSamplingEnabled ? 17 : 0),
+                + (fleetSamplingEnabled ? 17 : 0)
+                + (machine?.PendingDiskUsageScanJson is { Length: > 0 } ? 23 : 0),
             SampleIntervalSeconds = primary.SampleIntervalSeconds,
             UploadIntervalSeconds = primary.UploadIntervalSeconds,
             ConfigRefreshSeconds = primary.ConfigRefreshSeconds,
             MinCpuPercentToTrack = primary.MinCpuPercentToTrack,
             IncludeProcesses = include,
             ExcludeProcesses = exclude,
-            KnownApps = knownApps.Select(a => new KnownAppDto
-            {
-                DisplayName = a.DisplayName,
-                ProcessName = a.ProcessName,
-                Enabled = a.EnabledByDefault && !pausedIncludes.Contains(a.ProcessName)
-            }).ToList(),
+            KnownApps = [],
             MetricThresholds = thresholds,
             ProcessPauses = pauseDtos,
             PendingAppAnalysis = machine?.PendingAppAnalysis == true,
             PendingCommands = RemoteMachineService.DeserializeCommands(machine?.PendingCommandsJson),
             PendingTuflowStart = TuflowRunService.DeserializeStartRequest(machine?.PendingTuflowStartJson),
             PendingClientUpdate = ClientUpdateService.DeserializeRequest(machine?.PendingClientUpdateJson),
+            PendingClientDeposit = ClientUpdateService.DeserializeDepositRequest(machine?.PendingClientDepositJson),
+            PendingApiBaseUrl = string.IsNullOrWhiteSpace(machine?.PendingApiBaseUrl)
+                ? null
+                : machine!.PendingApiBaseUrl.Trim(),
+            PendingDiskUsageScan = DeserializeDiskUsageScanRequest(machine?.PendingDiskUsageScanJson),
             FleetSamplingEnabled = fleetSamplingEnabled,
             FleetProcessNames = ["tuflow"]
         };
+    }
+
+    private static DiskUsageScanRequestDto? DeserializeDiskUsageScanRequest(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return null;
+        try
+        {
+            return System.Text.Json.JsonSerializer.Deserialize<DiskUsageScanRequestDto>(json);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private sealed class PauseKeyComparer : IEqualityComparer<(string ProcessName, ProcessListKind ListKind)>
@@ -1075,6 +1267,8 @@ public static class SeedData
         await TryExec(db, "ALTER TABLE Machines ADD COLUMN PendingTuflowStartJson TEXT NULL");
         await TryExec(db, "ALTER TABLE Machines ADD COLUMN TuflowRunStatusJson TEXT NULL");
         await TryExec(db, "ALTER TABLE Machines ADD COLUMN PendingClientUpdateJson TEXT NULL");
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN PendingClientDepositJson TEXT NULL");
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN PendingApiBaseUrl TEXT NULL");
         await TryExec(db, "ALTER TABLE Machines ADD COLUMN ClientUpdateProgressJson TEXT NULL");
         await TryExec(db, "ALTER TABLE ProcessRuns ADD COLUMN PeakGpuPercent REAL NULL");
         await TryExec(db, "ALTER TABLE ProcessRuns ADD COLUMN DiskReadBytes INTEGER NULL");
@@ -1093,6 +1287,26 @@ public static class SeedData
                     (ClientName IS NOT NULL AND TRIM(ClientName) != '')
                  OR (ClientAddress IS NOT NULL AND TRIM(ClientAddress) != ''
                      AND ClientAddress NOT IN ('0.0.0.0', '::', '::1'))
+              )
+            """);
+        // Orphaned disconnects: agent first saw the session after WTS cleared client fields (rack RDP-to-console).
+        // Pattern: Local + empty/loopback client + never Active while tracked + some disconnected time.
+        // Moves Local time buckets into Inbound RDP so Socratize/stats match the corrected type.
+        await TryExec(db, """
+            UPDATE Sessions
+            SET SessionType = 1,
+                InboundRdpActiveSeconds = InboundRdpActiveSeconds + LocalActiveSeconds,
+                InboundRdpDisconnectedSeconds = InboundRdpDisconnectedSeconds + LocalDisconnectedSeconds,
+                LocalActiveSeconds = 0,
+                LocalDisconnectedSeconds = 0
+            WHERE SessionType = 0
+              AND ActiveSeconds = 0
+              AND DisconnectedSeconds > 0
+              AND (ClientName IS NULL OR TRIM(ClientName) = '')
+              AND (
+                    ClientAddress IS NULL
+                 OR TRIM(ClientAddress) = ''
+                 OR ClientAddress IN ('0.0.0.0', '::', '::1')
               )
             """);
         await TryExec(db, """
@@ -1180,6 +1394,24 @@ public static class SeedData
                 LicenseCostPerYear REAL NOT NULL
             )
             """);
+        await TryExec(db, """
+            CREATE TABLE IF NOT EXISTS AppLicensePurchases (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                Vendor TEXT NOT NULL DEFAULT '',
+                SoftwareName TEXT NOT NULL,
+                ProcessName TEXT NOT NULL,
+                ProcessCatalogEntryId INTEGER NULL,
+                LicenseCost REAL NOT NULL DEFAULT 0,
+                MaintenanceCost REAL NOT NULL DEFAULT 0,
+                PurchaseYear INTEGER NOT NULL,
+                WorkloadKind TEXT NOT NULL DEFAULT 'Design',
+                ComputeBias TEXT NOT NULL DEFAULT 'Either',
+                Notes TEXT NULL,
+                CreatedUtc TEXT NOT NULL,
+                FOREIGN KEY (ProcessCatalogEntryId) REFERENCES ProcessCatalogEntries(Id) ON DELETE SET NULL
+            )
+            """);
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN PurchaseDate TEXT NULL");
         await TryExec(db, "ALTER TABLE Machines ADD COLUMN AppsAnalyzedAt TEXT NULL");
         await TryExec(db, "ALTER TABLE Machines ADD COLUMN PendingAppAnalysis INTEGER NOT NULL DEFAULT 0");
         await TryExec(db, "ALTER TABLE Machines ADD COLUMN AppAnalysisStatus INTEGER NOT NULL DEFAULT 0");
@@ -1413,6 +1645,30 @@ public static class SeedData
         await TryExec(db, "ALTER TABLE ProcessCatalogEntries ADD COLUMN Description TEXT NULL");
         await TryExec(db, "ALTER TABLE ProcessCatalogEntries ADD COLUMN Category TEXT NULL");
         await TryExec(db, "ALTER TABLE ProcessCatalogEntries ADD COLUMN Subcategory TEXT NULL");
+        var advertiseColAdded = false;
+        try
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                "ALTER TABLE ProcessCatalogEntries ADD COLUMN AllowAdvertiseRdp INTEGER NOT NULL DEFAULT 0");
+            advertiseColAdded = true;
+        }
+        catch { /* column already exists */ }
+        if (advertiseColAdded)
+        {
+            await TryExec(db, $"""
+                UPDATE ProcessCatalogEntries
+                SET AllowAdvertiseRdp = 1
+                WHERE ProcessName IN (
+                    SELECT ProcessName FROM ProcessGroupAssignments WHERE "Group" = {(int)AppGroup.Specialization}
+                )
+                OR ProcessName IN (
+                    SELECT e.ProcessName
+                    FROM AppListEntries e
+                    INNER JOIN AppLists a ON a.Id = e.AppListId
+                    WHERE a.SystemKey = 'Specialization'
+                )
+                """);
+        }
 
         // Custom UI themes (Theme page) — full colour/font token model layered on a built-in base preset.
         await TryExec(db, """
@@ -1487,6 +1743,7 @@ public static class SeedData
                 RunName TEXT NOT NULL,
                 MachineId INTEGER NOT NULL,
                 TcfPath TEXT NOT NULL,
+                CmdPath TEXT NULL,
                 RequestedUtc TEXT NOT NULL,
                 RequestedBy TEXT NULL,
                 StartedUtc TEXT NULL,
@@ -1512,6 +1769,7 @@ public static class SeedData
         // if you applied the TuflowRunRecords table from an earlier version of this patch.
         await TryExec(db, "ALTER TABLE TuflowRunRecords ADD COLUMN RunName TEXT NOT NULL DEFAULT ''");
         await TryExec(db, "ALTER TABLE TuflowRunRecords ADD COLUMN ClockTimeRemainingHours REAL NULL");
+        await TryExec(db, "ALTER TABLE TuflowRunRecords ADD COLUMN CmdPath TEXT NULL");
         await TryExec(db, "ALTER TABLE FleetMetricSnapshots ADD COLUMN ProcessCpuPercent REAL NULL");
         await TryExec(db, "ALTER TABLE FleetMetricSnapshots ADD COLUMN ProcessGpuPercent REAL NULL");
         await TryExec(db, "ALTER TABLE FleetMetricSnapshots ADD COLUMN ProcessDiskReadMBps REAL NULL");
@@ -1520,6 +1778,21 @@ public static class SeedData
         await TryExec(db, "ALTER TABLE FleetMetricSnapshots ADD COLUMN TopGpuProcessesJson TEXT NOT NULL DEFAULT '[]'");
         await TryExec(db, "ALTER TABLE FleetMetricSnapshots ADD COLUMN TopDiskReadProcessesJson TEXT NOT NULL DEFAULT '[]'");
         await TryExec(db, "ALTER TABLE FleetMetricSnapshots ADD COLUMN TopDiskWriteProcessesJson TEXT NOT NULL DEFAULT '[]'");
+        await TryExec(db, "ALTER TABLE FleetMetricSnapshots ADD COLUMN TuflowInstanceCount INTEGER NULL");
+        await TryExec(db, "ALTER TABLE FleetMetricSnapshots ADD COLUMN ClaimedHpcSeats INTEGER NULL");
+        await TryExec(db, "ALTER TABLE FleetMetricSnapshots ADD COLUMN ClaimedClassicSeats INTEGER NULL");
+        await TryExec(db, "ALTER TABLE FleetMetricSnapshots ADD COLUMN TuflowClaimDetail TEXT NULL");
+        // GPU Engine perf counter glitches (1e13+%) blow up Today GPU h — null them out.
+        await TryExec(db, """
+            UPDATE FleetMetricSnapshots
+            SET GpuPercent = NULL
+            WHERE GpuPercent IS NOT NULL AND (GpuPercent < 0 OR GpuPercent > 1000)
+            """);
+        await TryExec(db, """
+            UPDATE FleetMetricSnapshots
+            SET ProcessGpuPercent = NULL
+            WHERE ProcessGpuPercent IS NOT NULL AND (ProcessGpuPercent < 0 OR ProcessGpuPercent > 1000)
+            """);
 
         // Machines list redesign — friendly names + team sections
         await TryExec(db, "ALTER TABLE Machines ADD COLUMN FriendlyName TEXT NULL");
@@ -1528,6 +1801,10 @@ public static class SeedData
         await TryExec(db, "ALTER TABLE Machines ADD COLUMN InventoryCollectedUtc TEXT NULL");
         await TryExec(db, "ALTER TABLE Machines ADD COLUMN DiskVolumesJson TEXT NULL");
         await TryExec(db, "ALTER TABLE Machines ADD COLUMN DiskVolumesUtc TEXT NULL");
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN PendingDiskUsageScanJson TEXT NULL");
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN DiskUsageScanJson TEXT NULL");
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN DiskUsageScanUtc TEXT NULL");
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN DiskUsageScanProgressJson TEXT NULL");
         await TryExec(db, "ALTER TABLE AppLists ADD COLUMN IsTeamExcluded INTEGER NOT NULL DEFAULT 0");
         await TryExec(db, "ALTER TABLE AppLists ADD COLUMN IsSystem INTEGER NOT NULL DEFAULT 0");
         await TryExec(db, "ALTER TABLE AppLists ADD COLUMN SystemKey TEXT NULL");
@@ -1545,6 +1822,7 @@ public static class SeedData
             )
             """);
         await TryExec(db, "CREATE UNIQUE INDEX IF NOT EXISTS IX_TeamAppListLinks_TeamId_AppListId ON TeamAppListLinks(TeamId, AppListId)");
+        await TryExec(db, "ALTER TABLE TeamAppListLinks ADD COLUMN IsPrimary INTEGER NOT NULL DEFAULT 0");
         // Idempotent backfill from legacy AppLists.TeamId / IsTeamExcluded
         await TryExec(db, """
             INSERT OR IGNORE INTO TeamAppListLinks (TeamId, AppListId, IsExcluded)
@@ -1552,6 +1830,40 @@ public static class SeedData
             FROM AppLists
             WHERE TeamId IS NOT NULL
             """);
+
+        await TryExec(db, """
+            CREATE TABLE IF NOT EXISTS SpecReviewItems (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                CatalogEntryId INTEGER NULL,
+                ProcessName TEXT NOT NULL,
+                ExecutablePath TEXT NOT NULL DEFAULT '',
+                DisplayName TEXT NULL,
+                TeamId INTEGER NOT NULL,
+                Status TEXT NOT NULL DEFAULT 'Pending',
+                CreatedUtc TEXT NOT NULL,
+                DecidedUtc TEXT NULL,
+                AutoAddedToPrimaryList INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (TeamId) REFERENCES Teams(Id) ON DELETE CASCADE
+            )
+            """);
+        await TryExec(db, "CREATE UNIQUE INDEX IF NOT EXISTS IX_SpecReviewItems_Team_Path ON SpecReviewItems(TeamId, ProcessName, ExecutablePath)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_SpecReviewItems_Status ON SpecReviewItems(Status)");
+
+        await TryExec(db, """
+            CREATE TABLE IF NOT EXISTS SpecStaleAlerts (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                CatalogEntryId INTEGER NULL,
+                ProcessName TEXT NOT NULL,
+                ExecutablePath TEXT NOT NULL DEFAULT '',
+                DisplayName TEXT NULL,
+                FirstFlaggedUtc TEXT NOT NULL,
+                LastSeenUtc TEXT NOT NULL,
+                ResolvedUtc TEXT NULL,
+                KeepSticky INTEGER NULL
+            )
+            """);
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_SpecStaleAlerts_Path ON SpecStaleAlerts(ProcessName, ExecutablePath)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_SpecStaleAlerts_ResolvedUtc ON SpecStaleAlerts(ResolvedUtc)");
 
         await TryExec(db, """
             CREATE TABLE IF NOT EXISTS MachineAppListOverrides (
@@ -1587,6 +1899,190 @@ public static class SeedData
             """);
         await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_MachineBookings_MachineId_StartUtc_EndUtc ON MachineBookings(MachineId, StartUtc, EndUtc)");
         await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_MachineBookings_BookedByEmail ON MachineBookings(BookedByEmail)");
+        await TryExec(db, "ALTER TABLE MachineBookings ADD COLUMN BookedByName TEXT NULL");
+
+        await TryExec(db, """
+            CREATE TABLE IF NOT EXISTS MachineSoftwareCapabilities (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                MachineId INTEGER NOT NULL,
+                Label TEXT NOT NULL,
+                Source INTEGER NOT NULL DEFAULT 0,
+                Status INTEGER NOT NULL DEFAULT 0,
+                CreatedUtc TEXT NOT NULL,
+                ReviewedUtc TEXT NULL,
+                ProposedBy TEXT NULL,
+                ReviewedBy TEXT NULL,
+                FOREIGN KEY (MachineId) REFERENCES Machines(Id) ON DELETE CASCADE
+            )
+            """);
+        await TryExec(db, "CREATE UNIQUE INDEX IF NOT EXISTS IX_MachineSoftwareCapabilities_MachineId_Label ON MachineSoftwareCapabilities(MachineId, Label)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_MachineSoftwareCapabilities_Status ON MachineSoftwareCapabilities(Status)");
+
+        await TryExec(db, """
+            CREATE TABLE IF NOT EXISTS SiteUsageEvents (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                OccurredUtc TEXT NOT NULL,
+                EventType TEXT NOT NULL,
+                Path TEXT NOT NULL,
+                Query TEXT NULL,
+                UserName TEXT NULL,
+                SessionId TEXT NULL,
+                PageViewId TEXT NULL,
+                DurationSeconds INTEGER NULL,
+                LinkHref TEXT NULL,
+                LinkText TEXT NULL,
+                IpAddress TEXT NULL,
+                UserAgent TEXT NULL,
+                Referrer TEXT NULL
+            )
+            """);
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_SiteUsageEvents_OccurredUtc ON SiteUsageEvents(OccurredUtc)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_SiteUsageEvents_EventType_OccurredUtc ON SiteUsageEvents(EventType, OccurredUtc)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_SiteUsageEvents_UserName_OccurredUtc ON SiteUsageEvents(UserName, OccurredUtc)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_SiteUsageEvents_Path_OccurredUtc ON SiteUsageEvents(Path, OccurredUtc)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_SiteUsageEvents_PageViewId ON SiteUsageEvents(PageViewId)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_SiteUsageEvents_SessionId ON SiteUsageEvents(SessionId)");
+
+        await TryExec(db, """
+            CREATE TABLE IF NOT EXISTS ApiHealthSamples (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                SampledAtUtc TEXT NOT NULL,
+                Ok INTEGER NOT NULL,
+                DbLatencyMs INTEGER NULL,
+                Detail TEXT NULL
+            )
+            """);
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_ApiHealthSamples_SampledAtUtc ON ApiHealthSamples(SampledAtUtc)");
+
+        await TryExec(db, """
+            CREATE TABLE IF NOT EXISTS ApiHealthIncidents (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                StartedUtc TEXT NOT NULL,
+                EndedUtc TEXT NULL,
+                Source TEXT NOT NULL,
+                Detail TEXT NULL
+            )
+            """);
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_ApiHealthIncidents_StartedUtc ON ApiHealthIncidents(StartedUtc)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_ApiHealthIncidents_EndedUtc ON ApiHealthIncidents(EndedUtc)");
+
+        // TUFLOW behaviour analytics (CPU start/stop detection + sample series).
+        // ExecuteSqlRaw treats single braces as format placeholders — use '{{}}' for a literal '{}'.
+        await TryExec(db, """
+            CREATE TABLE IF NOT EXISTS TuflowBehaviourRuns (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                RunId TEXT NOT NULL,
+                MachineId INTEGER NOT NULL,
+                Username TEXT NULL,
+                HardwareCpu TEXT NULL,
+                HardwareGpu TEXT NULL,
+                HardwareRamGb REAL NULL,
+                State TEXT NOT NULL,
+                ProcessFirstSeenUtc TEXT NOT NULL,
+                DetectedStartUtc TEXT NULL,
+                DetectedEndUtc TEXT NULL,
+                ProcessGoneUtc TEXT NULL,
+                RampUpSeconds REAL NULL,
+                RampDownSeconds REAL NULL,
+                ElevatedStreak INTEGER NOT NULL DEFAULT 0,
+                LowStreak INTEGER NOT NULL DEFAULT 0,
+                AbsentStreak INTEGER NOT NULL DEFAULT 0,
+                CandidateStartUtc TEXT NULL,
+                CandidateEndUtc TEXT NULL,
+                PeakCpuPercent REAL NULL,
+                PeakGpuPercent REAL NULL,
+                SumCpuPercent REAL NULL,
+                SumGpuPercent REAL NULL,
+                SampleCount INTEGER NOT NULL DEFAULT 0,
+                GpuPercentHistogramJson TEXT NOT NULL DEFAULT '{{}}',
+                GpuEnginesObservedJson TEXT NOT NULL DEFAULT '[]',
+                LinkedTuflowRunId TEXT NULL,
+                UpdatedUtc TEXT NOT NULL,
+                FOREIGN KEY (MachineId) REFERENCES Machines(Id) ON DELETE CASCADE
+            )
+            """);
+        await TryExec(db, "CREATE UNIQUE INDEX IF NOT EXISTS IX_TuflowBehaviourRuns_RunId ON TuflowBehaviourRuns(RunId)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_TuflowBehaviourRuns_Machine_State ON TuflowBehaviourRuns(MachineId, State)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_TuflowBehaviourRuns_Machine_DetectedStart ON TuflowBehaviourRuns(MachineId, DetectedStartUtc)");
+        await TryExec(db, """
+            CREATE TABLE IF NOT EXISTS TuflowBehaviourSamples (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                BehaviourRunId INTEGER NOT NULL,
+                SampledAtUtc TEXT NOT NULL,
+                IntervalSeconds INTEGER NOT NULL DEFAULT 30,
+                TuflowRunning INTEGER NOT NULL DEFAULT 0,
+                ProcessCpuPercent REAL NULL,
+                ProcessGpuPercent REAL NULL,
+                MachineCpuPercent REAL NULL,
+                MachineGpuPercent REAL NULL,
+                GpuEnginesJson TEXT NOT NULL DEFAULT '[]',
+                FOREIGN KEY (BehaviourRunId) REFERENCES TuflowBehaviourRuns(Id) ON DELETE CASCADE
+            )
+            """);
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_TuflowBehaviourSamples_Run_Sampled ON TuflowBehaviourSamples(BehaviourRunId, SampledAtUtc)");
+        await TryExec(db, "ALTER TABLE TuflowBehaviourSamples ADD COLUMN MachineRamUsedMb REAL NULL");
+        await TryExec(db, "ALTER TABLE TuflowBehaviourSamples ADD COLUMN ProcessDiskWriteMBps REAL NULL");
+        await TryExec(db, "ALTER TABLE TuflowBehaviourSamples ADD COLUMN MachineDiskWriteMBps REAL NULL");
+        await TryExec(db, "ALTER TABLE TuflowBehaviourSamples ADD COLUMN NetworkOutMBps REAL NULL");
+
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN PendingTuflowStopRunIdsJson TEXT NULL");
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN TuflowMaxConcurrentRuns INTEGER NOT NULL DEFAULT 1");
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN TuflowMaxGpuCards INTEGER NULL");
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN TuflowMaxCpuThreads INTEGER NULL");
+        await TryExec(db, """
+            CREATE TABLE IF NOT EXISTS TuflowQueues (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                MachineId INTEGER NULL,
+                Name TEXT NOT NULL,
+                IsTemplate INTEGER NOT NULL DEFAULT 0,
+                SavedUtc TEXT NOT NULL,
+                UpdatedUtc TEXT NOT NULL,
+                FOREIGN KEY (MachineId) REFERENCES Machines(Id) ON DELETE CASCADE
+            )
+            """);
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_TuflowQueues_MachineId ON TuflowQueues(MachineId)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_TuflowQueues_IsTemplate ON TuflowQueues(IsTemplate)");
+        await TryExec(db, """
+            CREATE TABLE IF NOT EXISTS TuflowQueueItems (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                QueueId INTEGER NOT NULL,
+                Priority INTEGER NOT NULL DEFAULT 0,
+                State TEXT NOT NULL,
+                AssignedMachineId INTEGER NULL,
+                LaunchMode TEXT NOT NULL DEFAULT 'ExeTcf',
+                ExePath TEXT NOT NULL DEFAULT '',
+                TcfPath TEXT NOT NULL DEFAULT '',
+                CmdPath TEXT NULL,
+                WorkingDirectory TEXT NULL,
+                ScenariosJson TEXT NOT NULL DEFAULT '[]',
+                EventsJson TEXT NOT NULL DEFAULT '[]',
+                ResultsFolder TEXT NULL,
+                RunName TEXT NULL,
+                RequestedBy TEXT NULL,
+                RunId TEXT NULL,
+                CreatedUtc TEXT NOT NULL,
+                StartedUtc TEXT NULL,
+                EndedUtc TEXT NULL,
+                ErrorSummary TEXT NULL,
+                FOREIGN KEY (QueueId) REFERENCES TuflowQueues(Id) ON DELETE CASCADE,
+                FOREIGN KEY (AssignedMachineId) REFERENCES Machines(Id) ON DELETE SET NULL
+            )
+            """);
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_TuflowQueueItems_Queue_Priority ON TuflowQueueItems(QueueId, Priority, Id)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_TuflowQueueItems_State ON TuflowQueueItems(State)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_TuflowQueueItems_AssignedMachineId ON TuflowQueueItems(AssignedMachineId)");
+        await TryExec(db, "CREATE INDEX IF NOT EXISTS IX_TuflowQueueItems_RunId ON TuflowQueueItems(RunId)");
+        await TryExec(db, "ALTER TABLE TuflowQueueItems ADD COLUMN UseLocalScratch INTEGER NOT NULL DEFAULT 0");
+        await TryExec(db, "ALTER TABLE TuflowQueueItems ADD COLUMN ArchiveShare TEXT NULL");
+        await TryExec(db, "ALTER TABLE TuflowQueueItems ADD COLUMN AutoCleanAfterVerify INTEGER NOT NULL DEFAULT 0");
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN TuflowPreferLocalScratch INTEGER NOT NULL DEFAULT 1");
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN TuflowScratchMinFreeGb REAL NOT NULL DEFAULT 50");
+        await TryExec(db, "ALTER TABLE Machines ADD COLUMN TuflowAllowScratchOnC INTEGER NOT NULL DEFAULT 0");
+        await TryExec(db, "ALTER TABLE TuflowRunRecords ADD COLUMN ScratchDrive TEXT NULL");
+        await TryExec(db, "ALTER TABLE TuflowRunRecords ADD COLUMN LocalResultsPath TEXT NULL");
+        await TryExec(db, "ALTER TABLE TuflowRunRecords ADD COLUMN ArchivePath TEXT NULL");
+        await TryExec(db, "ALTER TABLE TuflowRunRecords ADD COLUMN TransferState TEXT NULL");
+        await TryExec(db, "ALTER TABLE TuflowRunRecords ADD COLUMN TransferDetail TEXT NULL");
 
         await EnsureCanonicalTeamsAsync(db);
     }

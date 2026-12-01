@@ -19,7 +19,7 @@
 // confirm Windows auth reliably populates User.Identity.Name here, you can make the field readonly.
 //
 // NOTE on RunName ("which simulation"): the start form has an optional "Run name" text field. Left blank,
-// TuflowRunService.ResolveRunNameAsync falls back to the .tcf filename, then "Sim {N}" — see that method.
+// TuflowRunService.ResolveRunNameAsync falls back to the .tcf / .cmd filename, then "Sim {N}" — see that method.
 
 using Heimdall.Api.Services;
 using Heimdall.Shared.Contracts;
@@ -28,20 +28,22 @@ using Microsoft.AspNetCore.Mvc.RazorPages;
 
 namespace Heimdall.Api.Pages;
 
-public class TuflowRunsModel(TuflowRunService runs, FloodAccessGuard flood) : PageModel
+public class TuflowRunsModel(TuflowRunService runs, TuflowBehaviourService behaviour, FloodAccessGuard flood) : PageModel
 {
     public IReadOnlyList<TuflowRunRow> Rows { get; private set; } = [];
+    public IReadOnlyList<TuflowBehaviourService.TuflowBehaviourListRow> RecentDetectedRuns { get; private set; } = [];
     public int EnrolledCount { get; private set; }
     public int RunningCount { get; private set; }
 
     public async Task<IActionResult> OnGetAsync(CancellationToken ct)
     {
-        if (flood.ForbidIfDenied(HttpContext) is { } denied)
+        if (await flood.ForbidIfDeniedAsync(HttpContext) is { } denied)
             return denied;
 
         Rows = await runs.ListAsync(ct);
         EnrolledCount = Rows.Count;
         RunningCount = Rows.Count(r => r.TuflowRunningNow);
+        RecentDetectedRuns = await behaviour.ListRecentAsync(take: 25, ct);
         return Page();
     }
 
@@ -51,8 +53,10 @@ public class TuflowRunsModel(TuflowRunService runs, FloodAccessGuard flood) : Pa
     public async Task<IActionResult> OnPostStartAsync(
         string hostname,
         string? runName,
-        string exePath,
-        string tcfPath,
+        string? launchMode,
+        string? exePath,
+        string? tcfPath,
+        string? cmdPath,
         string? workingDirectory,
         string? scenarios,
         string? events,
@@ -60,12 +64,29 @@ public class TuflowRunsModel(TuflowRunService runs, FloodAccessGuard flood) : Pa
         string? requestedBy,
         CancellationToken ct)
     {
-        if (flood.ForbidIfDenied(HttpContext) is { } denied)
+        if (await flood.ForbidIfDeniedAsync(HttpContext) is { } denied)
             return denied;
 
-        if (string.IsNullOrWhiteSpace(hostname) || string.IsNullOrWhiteSpace(exePath) || string.IsNullOrWhiteSpace(tcfPath))
+        if (string.IsNullOrWhiteSpace(hostname))
         {
-            TempData["Error"] = "Machine, TUFLOW .exe path and .tcf path are all required.";
+            TempData["Error"] = "Machine is required.";
+            return RedirectToPage();
+        }
+
+        var mode = string.Equals(launchMode, TuflowLaunchModes.Cmd, StringComparison.OrdinalIgnoreCase)
+            ? TuflowLaunchModes.Cmd
+            : TuflowLaunchModes.ExeTcf;
+
+        if (mode == TuflowLaunchModes.ExeTcf
+            && (string.IsNullOrWhiteSpace(exePath) || string.IsNullOrWhiteSpace(tcfPath)))
+        {
+            TempData["Error"] = "Machine, TUFLOW .exe path and .tcf path are all required for exe+.tcf launches.";
+            return RedirectToPage();
+        }
+
+        if (mode == TuflowLaunchModes.Cmd && string.IsNullOrWhiteSpace(cmdPath))
+        {
+            TempData["Error"] = "Machine and CMD/BAT path are required for \"Use existing CMD\" launches.";
             return RedirectToPage();
         }
 
@@ -76,24 +97,28 @@ public class TuflowRunsModel(TuflowRunService runs, FloodAccessGuard flood) : Pa
         var (ok, error, runId) = await runs.QueueStartAsync(
             hostname.Trim(),
             string.IsNullOrWhiteSpace(runName) ? null : runName.Trim(),
-            exePath.Trim(),
-            tcfPath.Trim(),
+            string.IsNullOrWhiteSpace(exePath) ? null : exePath.Trim(),
+            string.IsNullOrWhiteSpace(tcfPath) ? null : tcfPath.Trim(),
             workingDirectory,
             SplitTokens(scenarios),
             SplitTokens(events),
             resultsFolder,
             requestedBy: effectiveRequestedBy,
+            launchMode: mode,
+            cmdPath: string.IsNullOrWhiteSpace(cmdPath) ? null : cmdPath.Trim(),
             ct);
 
-        TempData[ok ? "Message" : "Error"] = ok
-            ? $"TUFLOW start queued for {hostname} (run {runId}). The agent picks this up within about 15-30s via the fast TUFLOW poll (see RunTuflowPollTickAsync), not the slower ConfigRefreshSeconds cycle."
-            : error;
+        TempData[ok ? "Message" : "Error"] = !ok
+            ? error
+            : string.Equals(error, "queued-wait", StringComparison.Ordinal)
+                ? $"Host is busy — added to {hostname}'s wait queue. It starts when this machine is free (or use Flood → Run Queue to spread across the fleet)."
+                : $"TUFLOW start queued for {hostname} (run {runId}). The agent picks this up within about 15-30s.";
         return RedirectToPage();
     }
 
     public async Task<IActionResult> OnPostStopGracefulAsync(string hostname, CancellationToken ct)
     {
-        if (flood.ForbidIfDenied(HttpContext) is { } denied)
+        if (await flood.ForbidIfDeniedAsync(HttpContext) is { } denied)
             return denied;
 
         if (string.IsNullOrWhiteSpace(hostname))
@@ -142,8 +167,29 @@ public class TuflowRunsModel(TuflowRunService runs, FloodAccessGuard flood) : Pa
         _ => "badge-ended"
     };
 
+    /// <summary>Prefer CMD/BAT filename when present; otherwise the .tcf path.</summary>
+    public static string? StatusPrimaryPath(TuflowRunStatusDto? status)
+    {
+        if (status is null) return null;
+        return !string.IsNullOrWhiteSpace(status.CmdPath) ? status.CmdPath : status.TcfPath;
+    }
+
+    public static string? StatusPrimaryFileName(TuflowRunStatusDto? status)
+    {
+        var path = StatusPrimaryPath(status);
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        try { return Path.GetFileName(path); }
+        catch { return path; }
+    }
+
     private static List<string> SplitTokens(string? raw) =>
         string.IsNullOrWhiteSpace(raw)
             ? []
             : raw.Split([' ', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+
+    public static string FormatDuration(TimeSpan t) =>
+        t.TotalHours >= 1 ? $"{(int)t.TotalHours}h {t.Minutes:D2}m" : $"{(int)t.TotalMinutes}m {t.Seconds:D2}s";
+
+    public static string FormatSeconds(double sec) =>
+        sec >= 3600 ? $"{sec / 3600.0:0.0}h" : sec >= 60 ? $"{sec / 60.0:0.0}m" : $"{sec:0}s";
 }

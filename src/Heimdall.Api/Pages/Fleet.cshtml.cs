@@ -15,6 +15,7 @@ public class FleetModel : PageModel
         ("live", "Live", "/FleetLive"),
         ("sessions", "Sessions", "/Sessions"),
         ("online", "Online status", "/RemoteMachines"),
+        ("storage", "Storage", "/Storage"),
         ("clients", "Client version", "/ClientVersion"),
         ("cost", "Cost", "/Cost"),
         ("stats", "Stats", "/Stats"),
@@ -48,6 +49,19 @@ public class FleetModel : PageModel
         var key = (tab ?? "machines").Trim().ToLowerInvariant();
         return Tabs.Any(t => t.Key == key) ? key : "machines";
     }
+
+    public static string? TabTooltip(string key) => key switch
+    {
+        "machines" => "Utilisation and last user for the selected period.",
+        "live" => "Current CPU, GPU, disk, and network (~30s). Not ping or RDP.",
+        "sessions" => "Who signed in, and active vs disconnected time.",
+        "online" => "Ping and RDP from this API host. Online/Offline is agent heartbeat (5 min), not ping.",
+        "storage" => "Drive free space and weekly deep scans (top folders, large files, hotspots).",
+        "clients" => "Agent build vs published pack. Deploy from here.",
+        "cost" => "Per-machine purchase, warranty, and 30-day hours. Org rollup is Finance.",
+        "stats" => "Usage ranking cards (top 3; expand for more).",
+        _ => null
+    };
 
     public static string PartialUrl(string tabKey, HttpRequest request)
     {

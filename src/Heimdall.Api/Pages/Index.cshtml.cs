@@ -28,7 +28,7 @@ public class IndexModel(HeimdallDbContext db, MachineUtilisationService util) : 
         PeriodLabel = MachineUtilisationService.PeriodOptions.First(p => p.Key == Period).Label;
 
         var now = DateTimeOffset.UtcNow;
-        var onlineCutoff = now.AddMinutes(-5);
+        var onlineCutoff = now.Add(-RemoteMachineService.OnlineWindow);
 
         var machines = await db.Machines.AsNoTracking()
             .Include(m => m.Team)
@@ -37,30 +37,23 @@ public class IndexModel(HeimdallDbContext db, MachineUtilisationService util) : 
         foreach (var m in machines)
             MachineHierarchy.EnsureDefaults(m);
 
-        var sessions = await db.Sessions.AsNoTracking().ToListAsync(ct);
-        var openByMachine = sessions
-            .Where(s => s.State != SessionState.Ended)
+        var machineIds = machines.Select(m => m.Id).ToList();
+        // SQLite cannot filter DateTimeOffset in SQL — load by MachineId, then freshness in memory.
+        var sessionHints = machineIds.Count == 0
+            ? []
+            : await db.Sessions.AsNoTracking()
+                .Where(s => machineIds.Contains(s.MachineId))
+                .Select(s => new { s.MachineId, s.Username, s.State, s.LastObservedUtc, s.ActiveSeconds })
+                .ToListAsync(ct);
+        var freshCutoff = now - MachineUtilisationService.SessionFreshness;
+        var openByMachine = sessionHints
+            .Where(s => s.State != SessionState.Ended && s.LastObservedUtc >= freshCutoff)
             .GroupBy(s => s.MachineId)
             .ToDictionary(g => g.Key, g => g.ToList());
 
         var utilByMachine = await util.ComputeAsync(machines.Select(m => m.Id).ToList(), Period, ct);
 
         var teams = await db.Teams.AsNoTracking().OrderBy(t => t.Name).ToListAsync(ct);
-        var activeLinks = await db.TeamAppListLinks.AsNoTracking()
-            .Include(l => l.AppList)
-            .ThenInclude(a => a.Entries)
-            .Where(l => !l.IsExcluded)
-            .ToListAsync(ct);
-        var appsByTeam = activeLinks
-            .GroupBy(l => l.TeamId)
-            .ToDictionary(
-                g => g.Key,
-                g => g.SelectMany(l => l.AppList.Entries)
-                    .Select(e => string.IsNullOrWhiteSpace(e.DisplayName) ? e.ProcessName : e.DisplayName!)
-                    .Where(n => !string.IsNullOrWhiteSpace(n))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
-                    .ToList());
 
         var rows = new List<MachineRow>();
         foreach (var m in machines)
@@ -70,8 +63,8 @@ public class IndexModel(HeimdallDbContext db, MachineUtilisationService util) : 
             var hasActiveSession = open.Any(s => s.State == SessionState.Active);
             var status = ResolveStatus(m.LastSeenUtc >= onlineCutoff, hasActiveSession);
 
-            var lastUser = sessions.Where(s => s.MachineId == m.Id)
-                .OrderByDescending(s => s.State == SessionState.Active)
+            var lastUser = sessionHints.Where(s => s.MachineId == m.Id)
+                .OrderByDescending(s => s.State == SessionState.Active && s.LastObservedUtc >= freshCutoff)
                 .ThenByDescending(s => s.LastObservedUtc)
                 .ThenByDescending(s => s.ActiveSeconds)
                 .FirstOrDefault();
@@ -109,16 +102,14 @@ public class IndexModel(HeimdallDbContext db, MachineUtilisationService util) : 
                 .ToList();
             if (teamRows.Count == 0)
                 continue;
-            appsByTeam.TryGetValue(team.Id, out var apps);
-            apps ??= [];
-            sections.Add(new TeamSection(team.Id, team.Name, FormatAppsHeader(apps), string.Join(" · ", apps), teamRows));
+            sections.Add(new TeamSection(team.Id, team.Name, teamRows));
         }
 
         var unassigned = rows.Where(r => r.TeamId is null)
             .OrderBy(r => r.DisplayName, StringComparer.OrdinalIgnoreCase)
             .ToList();
         if (unassigned.Count > 0)
-            sections.Add(new TeamSection(null, "Unassigned", "", "", unassigned));
+            sections.Add(new TeamSection(null, "Unassigned", unassigned));
 
         Sections = sections;
         return Page();
@@ -142,6 +133,38 @@ public class IndexModel(HeimdallDbContext db, MachineUtilisationService util) : 
         var match = RangeOptions.FirstOrDefault(o => o.Key == key);
         return match.Key is null ? RangeOptions[1] : match;
     }
+
+    /// <summary>Local calendar day 00:00 for the instant's time zone.</summary>
+    public static DateTimeOffset StartOfLocalDay(DateTimeOffset instant) =>
+        new(DateTime.SpecifyKind(instant.ToLocalTime().Date, DateTimeKind.Local));
+
+    /// <summary>UTC query window for shared Range keys. 1d = local midnight → now; others = rolling N days.</summary>
+    public static (DateTimeOffset FromUtc, DateTimeOffset ToUtc) ResolveRangeWindow(string? range, DateTimeOffset? now = null)
+    {
+        var (key, _, days) = ResolveRange(range);
+        var to = now ?? DateTimeOffset.UtcNow;
+        if (key == "1d")
+            return (StartOfLocalDay(to), to);
+        return (to.AddDays(-days), to);
+    }
+
+    /// <summary>Map Fleet Computers <c>period</c> onto Apps/Sessions/User/Machine <c>range</c> keys.</summary>
+    public static string RangeFromPeriod(string? period) =>
+        MachineUtilisationService.NormalizePeriod(period) switch
+        {
+            "today" or "24h" => "1d",
+            "5d" or "7d" => "7d",
+            "30d" => "4w",
+            "all" => "year",
+            _ => "7d"
+        };
+
+    /// <summary>Map Stats quick-range days onto shared <c>range</c> keys.</summary>
+    public static string RangeFromStatsDays(int days) =>
+        days <= 1 ? "1d" : days <= 7 ? "7d" : days <= 30 ? "4w" : days <= 90 ? "quarter" : days <= 182 ? "6m" : "year";
+
+    public static string FormatLocalTimestamp(DateTimeOffset utc) =>
+        RemoteMachineService.FormatAgentContact(utc);
 
     public static string FormatRelativeUtc(DateTimeOffset utc)
     {
@@ -205,17 +228,6 @@ public class IndexModel(HeimdallDbContext db, MachineUtilisationService util) : 
         return string.Join(" · ", parts);
     }
 
-    private static string FormatAppsHeader(IReadOnlyList<string> apps)
-    {
-        if (apps.Count == 0) return "";
-        const int max = 5;
-        var shown = apps.Take(max).ToList();
-        var text = string.Join(" – ", shown);
-        if (apps.Count > max)
-            text += " …";
-        return text;
-    }
-
     public enum MachineStatus { Active, Idle, Off }
 
     public sealed record MachineRow(
@@ -234,7 +246,5 @@ public class IndexModel(HeimdallDbContext db, MachineUtilisationService util) : 
     public sealed record TeamSection(
         int? TeamId,
         string TeamName,
-        string AppsShort,
-        string AppsFull,
         IReadOnlyList<MachineRow> Machines);
 }

@@ -336,6 +336,64 @@ public sealed class ProcessCatalogService(HeimdallDbContext db, ProcessGroupServ
         return new UpsertSummary(totalNew, totalUpdated, allNewNames);
     }
 
+    /// <summary>
+    /// Admin/pre-install catalog row: path/exe/friendly/description without requiring a live sighting.
+    /// Bypasses discovery eligibility filters so software can be listed before it is installed.
+    /// </summary>
+    public async Task<ProcessCatalogEntry> EnsureManualEntryAsync(
+        string processName,
+        string? executablePath,
+        string? displayName,
+        string? description,
+        CancellationToken ct = default)
+    {
+        var name = ConfigService.NormalizeProcessName(processName);
+        if (name.Length == 0)
+            throw new ArgumentException("Process name is required.", nameof(processName));
+
+        var path = string.IsNullOrWhiteSpace(executablePath) ? "" : executablePath.Trim();
+        var now = DateTimeOffset.UtcNow;
+        var existing = await db.ProcessCatalogEntries
+            .FirstOrDefaultAsync(e =>
+                e.ProcessName == name
+                && e.ExecutablePath == path, ct);
+
+        if (existing is null && path.Length > 0)
+        {
+            existing = await db.ProcessCatalogEntries
+                .FirstOrDefaultAsync(e =>
+                    e.ProcessName == name
+                    && (e.ExecutablePath == null || e.ExecutablePath == ""), ct);
+        }
+
+        if (existing is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(displayName))
+                existing.DisplayName = displayName.Trim();
+            if (!string.IsNullOrWhiteSpace(description))
+                existing.Description = description.Trim();
+            if (path.Length > 0 && string.IsNullOrWhiteSpace(existing.ExecutablePath))
+                existing.ExecutablePath = path;
+            existing.LastSeenUtc = now;
+            await db.SaveChangesAsync(ct);
+            return existing;
+        }
+
+        var entry = new ProcessCatalogEntry
+        {
+            ProcessName = name,
+            ExecutablePath = path,
+            DisplayName = string.IsNullOrWhiteSpace(displayName) ? null : displayName.Trim(),
+            Description = string.IsNullOrWhiteSpace(description) ? null : description.Trim(),
+            FirstSeenUtc = now,
+            LastSeenUtc = now,
+            SeenCount = 0
+        };
+        db.ProcessCatalogEntries.Add(entry);
+        await db.SaveChangesAsync(ct);
+        return entry;
+    }
+
     /// <summary>Insert/refresh catalog rows for a batch of observed processes; flags + logs newly-identified ones.</summary>
     public Task<UpsertSummary> UpsertAsync(
         IEnumerable<CatalogItem> items,
@@ -459,13 +517,31 @@ public sealed class ProcessCatalogService(HeimdallDbContext db, ProcessGroupServ
 
     /// <summary>
     /// Heuristics (kept intentionally simple, documented for the Help page):
-    ///  1. Same install folder as another process that already has a confident classification.
-    ///  2. Same publisher (CompanyName from file version info) as another confidently-classified process.
+    ///  1. Same Program Files program root (see <see cref="Heimdall.Shared.ProgramInstallRoot"/>)
+    ///     as another process that already has a confident classification —
+    ///     e.g. siblings under C:\Program Files\PowerToys\ or Autodesk\Revit 2025\.
+    ///  2. Same immediate install folder (narrower fallback when program root is unavailable).
+    ///  3. Same publisher (CompanyName from file version info) as another confidently-classified process.
     /// Only ever a suggestion — never auto-applied; a human still confirms via the classification CSV or group buttons.
     /// </summary>
     private static (AppGroup? Group, string? Reason) SuggestClassification(
         CatalogItem item, List<ProcessCatalogEntry> pool, ProcessClassificationContext ctx)
     {
+        var program = ProgramInstallRoot.TryExtract(item.ExecutablePath);
+        if (program is not null)
+        {
+            var match = pool.FirstOrDefault(p =>
+                !string.Equals(p.ProcessName, item.ProcessName, StringComparison.OrdinalIgnoreCase) &&
+                ProgramInstallRoot.SameProgram(item.ExecutablePath, p.ExecutablePath) &&
+                ResolvedGroup(p.ProcessName, ctx) is not null);
+            if (match is not null)
+            {
+                var group = ResolvedGroup(match.ProcessName, ctx)!.Value;
+                return (group,
+                    $"Same program “{program.DisplayName}” as “{match.ProcessName}” ({ProcessClassification.GroupLabel(group)}).");
+            }
+        }
+
         var dir = TryGetDirectory(item.ExecutablePath);
         if (dir is not null)
         {
@@ -514,6 +590,40 @@ public sealed class ProcessCatalogService(HeimdallDbContext db, ProcessGroupServ
 
     private static string? NullIfEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s.Trim();
 
+    /// <summary>
+    /// Distinct process names in the catalog that share the same Program Files program identity
+    /// as <paramref name="executablePath"/> (includes the seed process when present).
+    /// </summary>
+    public async Task<IReadOnlyList<string>> GetProcessNamesInSameProgramAsync(
+        string? executablePath,
+        string? seedProcessName = null,
+        CancellationToken ct = default)
+    {
+        var key = ProgramInstallRoot.TryGetKey(executablePath);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(seedProcessName))
+            names.Add(ConfigService.NormalizeProcessName(seedProcessName));
+
+        if (key is null)
+            return names.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+
+        // Load candidates under Program Files only — filter program key in memory.
+        var candidates = await db.ProcessCatalogEntries.AsNoTracking()
+            .Where(e => e.ExecutablePath != null && e.ExecutablePath != ""
+                        && (e.ExecutablePath.StartsWith(@"C:\Program Files\")
+                            || e.ExecutablePath.StartsWith(@"C:\Program Files (x86)\")))
+            .Select(e => new { e.ProcessName, e.ExecutablePath })
+            .ToListAsync(ct);
+
+        foreach (var c in candidates)
+        {
+            if (ProgramInstallRoot.SameProgram(executablePath, c.ExecutablePath))
+                names.Add(ConfigService.NormalizeProcessName(c.ProcessName));
+        }
+
+        return names.OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
     public Task<int> CountAsync(CancellationToken ct = default) => db.ProcessCatalogEntries.CountAsync(ct);
 
     /// <summary>
@@ -552,6 +662,32 @@ public sealed class ProcessCatalogService(HeimdallDbContext db, ProcessGroupServ
     /// <summary>Hostnames that have reported this catalog entry (from SeenHostnamesJson).</summary>
     public static IReadOnlyList<string> GetSeenHostnames(ProcessCatalogEntry entry) =>
         DeserializeHostSightings(entry.SeenHostnamesJson).Keys.OrderBy(h => h, StringComparer.OrdinalIgnoreCase).ToList();
+
+    /// <summary>Hostname → last seen / count for a catalog entry.</summary>
+    public static IReadOnlyDictionary<string, (DateTimeOffset LastSeenUtc, int Count)> GetHostSightingMap(ProcessCatalogEntry entry)
+    {
+        var map = DeserializeHostSightings(entry.SeenHostnamesJson);
+        return map.ToDictionary(
+            kv => kv.Key,
+            kv => (kv.Value.LastSeenUtc, kv.Value.Count),
+            StringComparer.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Drop a host from SeenHostnamesJson (app gone from that machine).</summary>
+    public async Task<bool> RemoveHostnameAsync(int catalogEntryId, string hostname, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(hostname)) return false;
+        var entry = await db.ProcessCatalogEntries.FirstOrDefaultAsync(e => e.Id == catalogEntryId, ct);
+        if (entry is null) return false;
+        var sightings = DeserializeHostSightings(entry.SeenHostnamesJson);
+        if (!sightings.Remove(hostname.Trim()))
+            return false;
+        entry.SeenHostnamesJson = sightings.Count == 0 ? null : SerializeHostSightings(sightings);
+        if (string.Equals(entry.LastSeenHostname, hostname.Trim(), StringComparison.OrdinalIgnoreCase))
+            entry.LastSeenHostname = sightings.Keys.OrderByDescending(h => sightings[h].LastSeenUtc).FirstOrDefault();
+        await db.SaveChangesAsync(ct);
+        return true;
+    }
 
     private static void RecordHostname(ProcessCatalogEntry row, string? hostname, DateTimeOffset now, bool incrementSeenCount)
     {

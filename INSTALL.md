@@ -2,7 +2,7 @@
 
 This guide installs the **Heimdall API + dashboard** (server) and the **Heimdall Agent** (workstation collector) as Windows services.
 
-**Auth (POC):** API key only (`X-Heimdall-Key`). There is **no Entra / AD website login** yet — treat the dashboard as trusted-LAN / POC only.
+**Auth (POC):** Agent ingest uses API key only (`X-Heimdall-Key`). There is **no Entra / AD website login** for the general dashboard yet — treat it as trusted-LAN / POC only. **Teams membership** can optionally use Entra Graph (see **Admin → Auth** and [Entra ID (Graph) membership](#entra-id-graph-membership--secrets) below); that is directory sync, not SSO.
 
 **RepoSync users:** a typical local clone path is `C:\Users\christopher.owen\Cursor\Heimdall`. You can clone anywhere; installers resolve the repo root from the `scripts` folder.
 
@@ -25,11 +25,11 @@ Left buttons run actions. Right side has **two Steps branches** (click a step fo
 1. **Client install** (default) — prepare → create pack → push/copy → `Install.lnk` on target → verify on dashboard  
 2. **Server install** — prepare → install API → verify dashboard → then switch to Client branch for agents  
 
-Left actions include: Install API, Create client pack, **Push client pack to PC…** (hostname → `\\HOST\C$\Temp\Heimdall-Client`), Install agent, health/logs/backup/diagnostics.
+Left actions include: Install API, Create client pack, **Push client pack to PC…** (hostname → `\\HOST\C$\Temp\Heimdall-Client-v{version}`), Install agent, health/logs/backup/diagnostics.
 
 On client PCs you only need **`Install.lnk`** (from the pushed/copied pack). Logs: `%ProgramData%\Heimdall\logs\`.
 
-**Push requirements:** your account needs admin rights on the target (C$ / SMB). After push, on the target PC run `C:\Temp\Heimdall-Client\Install.lnk` elevated.
+**Push requirements:** your account needs admin rights on the target (C$ / SMB). After push, on the target PC run `C:\Temp\Heimdall-Client-v{version}\Install.lnk` elevated (version from pack `VERSION.json`).
 
 **If you still see “Pack collector” / old Steps text:** pull latest `main`, then run `scripts\New-HeimdallShortcuts.cmd` and reopen `scripts\Heimdall-Setup.lnk` (or `Heimdall-LaunchControl.lnk` — same UI).
 
@@ -165,6 +165,18 @@ What it does:
 
 **Install log:** `%ProgramData%\Heimdall\logs\install-agent-YYYYMMDD-HHMMSS.log`
 
+See **[docs/CLIENT.md](docs/CLIENT.md)** for how the agent collects data, fleet snapshots, TUFLOW, and silent `UpdateClient` deploy.
+
+### Option C — Silent client update (after bootstrap)
+
+Once agents report version **≥ 3** (and one manual install has been done for older agents):
+
+1. On the API host: **Fleet → Client version** → **Pack client** (when Ready)
+2. Select hosts → **Deploy Client** — queues download + service restart
+3. Updates **defer** while an interactive session is Active
+
+Agents below version 3 need **Install.lnk** or Setup push once before silent Deploy works.
+
 ---
 
 ## 3. Verify
@@ -175,7 +187,7 @@ What it does:
 | **Dashboard** | http://SERVER:5080 |
 | **API service** | `Get-Service HeimdallApi` → Running |
 | **Agent service** | `Get-Service HeimdallAgent` → Running |
-| **First heartbeat** | Dashboard → **Machines** — your hostname should appear after the agent’s first successful heartbeat |
+| **First heartbeat** | Dashboard → **Fleet → Computers** — hostname after first successful heartbeat |
 
 Quick PowerShell checks:
 
@@ -219,7 +231,7 @@ Repo-based `Install-Agent` cannot publish `net10.0` with SDK 8. Use the portable
 |------|----------------|
 | API DB (live) | `%ProgramData%\Heimdall\heimdall.db` |
 | API DB (sandbox / dev) | `%ProgramData%\Heimdall\heimdall-dev.db` |
-| Agent offline queue | `%ProgramData%\Heimdall\queue.db` |
+| Agent offline queue | `%ProgramData%\Heimdall\queue.db` (gzip; ~500 MB cap; ingest + fleet + live samples) |
 
 Ensure `%ProgramData%\Heimdall\` exists and the service account (LocalSystem by default) can write there. Do not commit or overwrite these DBs into the git clone.
 
@@ -231,9 +243,18 @@ Ensure `%ProgramData%\Heimdall\` exists and the service account (LocalSystem by 
 
 **Backup API DB:** Heimdall Setup → **Backup API database** copies `\\HOST\C$\ProgramData\Heimdall\heimdall.db` locally to `%LOCALAPPDATA%\Heimdall\backups\` (and tries `...\backups\` on the API PC). Same SMB/admin-share access as **Open remote logs**.
 
-### Entra ID (Graph) membership — secrets
+### Entra ID (Graph) membership — secrets and toggles
 
-Team membership sync uses an Entra **app registration** (client credentials). **Do not** put the client secret in git or in `appsettings.json`.
+Team membership sync uses an Entra **app registration** (client credentials). **Do not** put the client secret in git or in `appsettings.json`. This is **not** site-wide SSO.
+
+**Admin → Auth** toggles (stored in SQLite `SystemFlags`):
+
+| Source | Default | Role |
+|--------|---------|------|
+| **Manual / CSV** | On | Backup — add people on team detail or Import CSV |
+| **Entra Graph sync** | Off | Enable after Graph admin consent; unlocks Sync from Entra |
+
+Use **Test Entra connection** on Auth: token OK + group-read fail usually means Application permissions still lack admin consent.
 
 On the API host (elevated):
 
@@ -249,7 +270,7 @@ That writes `%ProgramData%\Heimdall\secrets\entra.json` with a **DPAPI LocalMach
 Restart-Service HeimdallApi
 ```
 
-No redirect URI is required for this flow. App permissions: Application `Group.Read.All` + `User.Read.All` (or `GroupMember.Read.All`) with admin consent.
+No redirect URI is required for this flow. App permissions: Application `Group.Read.All` + `User.Read.All` (or `GroupMember.Read.All`) with admin consent. Then Admin → Auth → Probe → enable Entra Graph → Edit team (group Object ID) → Sync from Entra.
 
 ### API key mismatch
 
@@ -289,6 +310,10 @@ Staff Access can tie sign-in to the user's **Windows account** (Negotiate/NTLM/K
 3. Register staff in **Admin → Remote Access Groups** using emails that match AD: UPN (`user@domain.com`) or `user@` one of `EmailDomainSuffixes`.
 4. Restart **`HeimdallApi`** after changing `appsettings.json`.
 
+### CodeMeter TUFLOW licenses (Flood Live)
+
+Optional. On the **API host** (Windows), install [CodeMeter Runtime](https://www.wibu.com/), ensure `cmu32.exe` can reach Arup license servers, then set `Heimdall:CodeMeter:Enabled` to `true` in the installed `appsettings.json` (servers/product codes ship preconfigured for HPC 926 / Classic 920). Flood Live shows pool used/available and per-machine seats matched by `Machine.LastIp`. Poll interval defaults to 60s; the Live strip shows poll duration. Leave `Enabled: false` on hosts without Runtime (including Linux).
+
 **IIS alternative:** If you reverse-proxy with IIS instead of direct Kestrel, enable **Windows Authentication** on the IIS site and disable Anonymous for `/StaffAccess`, `/Staff`, and `/api/staff/*`; forward `X-Forwarded-*` headers. Kestrel-as-service (default installer) supports Negotiate directly — no IIS required.
 
 **Limitations:** Non–domain-joined PCs, macOS/Linux browsers, Safari, and some VPN clients may not send Windows credentials; staff on those machines cannot use Staff Access until they use a domain-joined Windows PC and intranet browser. This is intentional — it prevents email impersonation without passwords.
@@ -299,7 +324,19 @@ Staff Access can tie sign-in to the user's **Windows account** (Negotiate/NTLM/K
 
 If install or runtime fails, collect a bundle and paste/upload it in Cursor chat (or email the zip).
 
-**Elevated optional** (service queries work better as admin):
+**Known locations on the API host**
+
+| Path | Purpose |
+|------|---------|
+| `%ProgramData%\Heimdall\logs\api\` | Rolling API runtime logs (`heimdall-api-yyyyMMdd.log`) — use when the service will not start |
+| `%ProgramData%\Heimdall\logs\ops\` | Admin/ops action log (pack, deploy, deposit, restart, …) |
+| `%ProgramData%\Heimdall\logs\` | Install / pack / Launch Control script logs |
+| `C:\Temp\Heimdall.API\Logs\` | Grab-and-go diagnostic dumps (Admin Collect + offline script) |
+| Windows Application Event Log | `HeimdallApi` / .NET Runtime / Service Control Manager |
+
+**While the API is running:** Admin → **Diagnostics** → **Collect diagnostics** (writes under `C:\Temp\Heimdall.API\Logs`).
+
+**When the service will not start** (elevated optional — service queries work better as admin):
 
 ```text
 scripts\Collect-Diagnostics.cmd
@@ -311,14 +348,16 @@ Or:
 .\scripts\collect-diagnostics.ps1
 ```
 
+Default output root is `C:\Temp\Heimdall.API\Logs\diagnostics-{stamp}\` (+ sibling `.zip`). The script still gathers ProgramData logs, services, Event Log, and redacted appsettings even if `/api/health` is unreachable.
+
 The script gathers:
 
-- Recent install logs under `%ProgramData%\Heimdall\logs\`
+- Recent logs under `%ProgramData%\Heimdall\logs\` (including `api\` / `ops\` when present)
 - Service status for `HeimdallApi` / `HeimdallAgent`
 - `GET /api/health` if reachable
 - Hostname, OS info
 - Redacted agent/API appsettings (API key → last 4 chars only)
-- Recent stdout/stderr-style service / log snippets when available
+- Recent Application Event Log entries mentioning Heimdall / .NET / SCM
 
 It prints a **folder or zip path** at the end and pauses. Upload that zip (or the folder contents) when asking for help.
 

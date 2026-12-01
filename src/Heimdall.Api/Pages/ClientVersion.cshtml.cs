@@ -9,13 +9,15 @@ namespace Heimdall.Api.Pages;
 
 /// <summary>
 /// Fleet view: agent simple version per host vs. published baseline (PublishedVersionService).
-/// Online = last seen within 5 minutes; in-use from heartbeat; Active User from open sessions.
+/// Online = last seen within <see cref="RemoteMachineService.ClientVersionOnlineWindow"/> (5 minutes;
+/// deliberately looser than Live's 60s window); in-use from heartbeat; Active User from open sessions.
 /// Pack readiness + silent Deploy Client (agent pull).
 /// </summary>
 public class ClientVersionModel(
     HeimdallDbContext db,
     PublishedVersionService publishedVersion,
-    ClientUpdateService clientUpdates) : PageModel
+    ClientUpdateService clientUpdates,
+    ClientPackSharePushService packSharePush) : PageModel
 {
     public string? PublishedVersion { get; private set; }
     public int? PublishedSimpleVersion { get; private set; }
@@ -28,11 +30,20 @@ public class ClientVersionModel(
     public int OutOfDateCount { get; private set; }
     public int UnknownCount { get; private set; }
 
+    /// <summary>Preferred UNC/folder for Push pack zip to share (config + last used).</summary>
+    public string PackSharePath { get; private set; } = ClientPackSharePushService.DefaultSharePath;
+
     [BindProperty]
     public string? NewPublishedVersion { get; set; }
 
     [BindProperty]
     public List<string> SelectedHostnames { get; set; } = [];
+
+    [BindProperty]
+    public string? NewApiBaseUrl { get; set; }
+
+    [BindProperty]
+    public string? SharePath { get; set; }
 
     public async Task<IActionResult> OnGetAsync(CancellationToken ct)
     {
@@ -80,11 +91,87 @@ public class ClientVersionModel(
         return RedirectToOpsClients();
     }
 
+    public async Task<IActionResult> OnPostRestartAgentAsync(CancellationToken ct)
+    {
+        if (SelectedHostnames.Count == 0)
+        {
+            TempData["Error"] = "Select at least one machine to restart.";
+            return RedirectToOpsClients();
+        }
+
+        var (queued, _, message) = await clientUpdates.QueueRestartAgentAsync(SelectedHostnames, ct);
+        if (queued == 0)
+            TempData["Error"] = message;
+        else
+            TempData["Message"] = message;
+        return RedirectToOpsClients();
+    }
+
+    public async Task<IActionResult> OnPostCleanupStagingAsync(CancellationToken ct)
+    {
+        if (SelectedHostnames.Count == 0)
+        {
+            TempData["Error"] = "Select at least one machine to clean staging folders.";
+            return RedirectToOpsClients();
+        }
+
+        var (queued, _, message) = await clientUpdates.QueueCleanupStagingAsync(SelectedHostnames, ct);
+        if (queued == 0)
+            TempData["Error"] = message;
+        else
+            TempData["Message"] = message;
+        return RedirectToOpsClients();
+    }
+
+    public async Task<IActionResult> OnPostDepositClientPackAsync(CancellationToken ct)
+    {
+        if (SelectedHostnames.Count == 0)
+        {
+            TempData["Error"] = "Select at least one machine to deposit the client pack.";
+            return RedirectToOpsClients();
+        }
+
+        var result = await clientUpdates.QueueDepositClientPackAsync(SelectedHostnames, ct);
+        if (result.Queued == 0)
+            TempData["Error"] = result.Message;
+        else
+            TempData["Message"] = result.Message;
+        return RedirectToOpsClients();
+    }
+
+    public async Task<IActionResult> OnPostSetApiBaseUrlAsync(CancellationToken ct)
+    {
+        if (SelectedHostnames.Count == 0)
+        {
+            TempData["Error"] = "Select at least one machine to set the API URL.";
+            return RedirectToOpsClients();
+        }
+
+        var (queued, _, message) = await clientUpdates.QueueSetApiBaseUrlAsync(SelectedHostnames, NewApiBaseUrl ?? "", ct);
+        if (queued == 0)
+            TempData["Error"] = message;
+        else
+            TempData["Message"] = message;
+        return RedirectToOpsClients();
+    }
+
+    public IActionResult OnPostPushPackZipToShare()
+    {
+        var (ok, message, _, _) = packSharePush.PushVersionedZipToShare(SharePath);
+        if (ok)
+            TempData["Message"] = message;
+        else
+            TempData["Error"] = message;
+        return RedirectToOpsClients();
+    }
+
     private static IActionResult RedirectToOpsClients() =>
         new RedirectResult("/Fleet?tab=clients");
 
     private async Task LoadAsync(CancellationToken ct)
     {
+        PackSharePath = packSharePush.GetPreferredSharePath();
+
         var info = await publishedVersion.GetAsync(ct);
         PublishedVersion = info.Version;
         PublishedSimpleVersion = VersionCompare.TryGetSimpleVersion(info.Version);
@@ -93,7 +180,7 @@ public class ClientVersionModel(
         PublishedSetBy = info.SetBy;
 
         var now = DateTimeOffset.UtcNow;
-        var onlineCutoff = now.AddMinutes(-5);
+        var onlineCutoff = now.Add(-RemoteMachineService.ClientVersionOnlineWindow);
 
         var machines = await db.Machines.AsNoTracking()
             .OrderBy(m => m.Hostname)
@@ -114,6 +201,7 @@ public class ClientVersionModel(
         {
             var simple = VersionCompare.TryGetSimpleVersion(m.AgentVersion);
             var behind = VersionCompare.GetVersionsBehind(PublishedVersion, m.AgentVersion);
+            var friendly = string.IsNullOrWhiteSpace(m.FriendlyName) ? null : m.FriendlyName.Trim();
 
             ClientVersionStatus status;
             if (string.IsNullOrWhiteSpace(PublishedVersion))
@@ -138,6 +226,7 @@ public class ClientVersionModel(
             return new ClientRow(
                 m.Id,
                 m.Hostname,
+                friendly,
                 m.LastIp,
                 m.MachineGroup,
                 m.Region,
@@ -151,28 +240,32 @@ public class ClientVersionModel(
                 activeUserSession?.Username,
                 activeUserSession?.State,
                 m.ClientUpdateProgressJson,
+                m.PendingApiBaseUrl,
                 status);
-        }).ToList();
+        })
+            .OrderBy(r => r.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
 
         UpToDateCount = Rows.Count(r => r.Status == ClientVersionStatus.UpToDate);
         OutOfDateCount = Rows.Count(r => r.Status is ClientVersionStatus.OutOfDate or ClientVersionStatus.Missing);
         UnknownCount = Rows.Count(r => r.Status == ClientVersionStatus.NoBaseline);
     }
 
-    public static string StatusBadgeClass(ClientVersionStatus status) => status switch
+    /// <summary>
+    /// Status is kept for summary counts and Select-out-of-date (data-status on rows); the Status column was removed — Behind + version show currency.
+    /// </summary>
+    public static string? BehindRowClass(int? versionsBehind) => versionsBehind switch
     {
-        ClientVersionStatus.UpToDate => "badge-active",
-        ClientVersionStatus.OutOfDate => "badge-expired",
-        ClientVersionStatus.Missing => "badge-expired",
-        _ => "badge-warn"
+        1 => "hd-row-highlight",
+        > 1 => "hd-row-behind-critical",
+        _ => null
     };
 
-    public static string StatusLabel(ClientVersionStatus status) => status switch
+    public static string? VersionCellClass(int? versionsBehind) => versionsBehind switch
     {
-        ClientVersionStatus.UpToDate => "Up to date",
-        ClientVersionStatus.OutOfDate => "Out of date",
-        ClientVersionStatus.Missing => "Missing / unknown",
-        _ => "No baseline set"
+        1 => "hd-client-ver-behind-1",
+        > 1 => "hd-client-ver-behind-2",
+        _ => null
     };
 
     public static string FormatContact(DateTimeOffset utc) => RemoteMachineService.FormatAgentContact(utc);
@@ -182,7 +275,14 @@ public class ClientVersionModel(
         var p = ClientUpdateService.DeserializeProgress(json);
         if (p is null)
             return null;
-        return string.IsNullOrWhiteSpace(p.Detail) ? p.Phase : $"{p.Phase}: {p.Detail}";
+        if (string.IsNullOrWhiteSpace(p.Detail))
+            return p.Phase;
+        // Agent details often already start with "Failed: …"; Phase is also "Failed" — avoid "Failed: Failed: …".
+        if (p.Detail.StartsWith(p.Phase + ":", StringComparison.OrdinalIgnoreCase)
+            || p.Detail.StartsWith(p.Phase + " ", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(p.Detail, p.Phase, StringComparison.OrdinalIgnoreCase))
+            return p.Detail;
+        return $"{p.Phase}: {p.Detail}";
     }
 
     public enum ClientVersionStatus
@@ -196,6 +296,7 @@ public class ClientVersionModel(
     public sealed record ClientRow(
         int MachineId,
         string Hostname,
+        string? FriendlyName,
         string? LastIp,
         string? MachineGroup,
         string? Region,
@@ -209,13 +310,19 @@ public class ClientVersionModel(
         string? ActiveUser,
         SessionState? ActiveUserState,
         string? ClientUpdateProgressJson,
-        ClientVersionStatus Status);
-
-    public static string ActiveUserBadgeClass(SessionState? state) => state switch
+        string? PendingApiBaseUrl,
+        ClientVersionStatus Status)
     {
-        SessionState.Active => "badge-active",
-        SessionState.Disconnected => "badge-expired",
-        _ => "badge-ended"
+        public string DisplayName =>
+            string.IsNullOrWhiteSpace(FriendlyName) ? Hostname : FriendlyName!;
+    }
+
+    /// <summary>Colored text (no pill) matching Computers Active/Off palette.</summary>
+    public static string ActiveUserTextClass(SessionState? state) => state switch
+    {
+        SessionState.Active => "hd-status-text hd-status-active",
+        SessionState.Disconnected => "hd-status-text hd-status-off",
+        _ => ""
     };
 
     public static string ActiveUserLabel(SessionState? state) => state switch

@@ -14,8 +14,16 @@
   (agent install + verify + logs only when payload\ is present).
 #>
 param(
-    [ValidateSet("Menu", "InstallApi", "PackCollector", "InstallCollector", "PushClientPack", "ClientCheck", "OpenLogs", "OpenRemoteLogs", "BackupApiDatabase", "RemoveSeedDemos", "Diagnostics")]
-    [string]$Mode = "Menu"
+    [ValidateSet(
+        "Menu", "InstallApi", "PackCollector", "InstallCollector", "PushClientPack",
+        "PushPackZip", "DepositPack", "RedeployApi", "Prerequisites",
+        "ClientCheck", "OpenLogs", "OpenRemoteLogs", "BackupApiDatabase", "BackupApiConfig",
+        "RemoveSeedDemos", "Diagnostics",
+        "MigrationInstallApi", "MigrationRestoreData", "MigrationVerifyHealth",
+        "MigrationRetargetAgents", "MigrationStopOldApi")]
+    [string]$Mode = "Menu",
+    # When set (e.g. from Heimdall Launch Control WPF), run the Mode action without the full Setup shell.
+    [switch]$ActionOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -60,8 +68,12 @@ $script:RemoteLogTargetsMax = 15
 $script:PushHostsFile = Join-Path $env:LOCALAPPDATA "Heimdall\push-hosts.json"
 $script:PushGroupsFile = Join-Path $env:LOCALAPPDATA "Heimdall\push-groups.json"
 $script:PushHostsMax = 300
+# Remembered UNC/local folder for "Push pack zip to network share" (non-destructive).
+$script:PackZipShareSettingsFile = Join-Path $env:LOCALAPPDATA "Heimdall\pack-zip-share.json"
+$script:PackZipShareDefault = "\\global\australasia\bne\programs\installfiles\Heimdall"
 $script:AgentInstallDir = Join-Path ${env:ProgramFiles} "Heimdall\Agent"
 $script:AgentAppSettingsPath = Join-Path $script:AgentInstallDir "appsettings.json"
+$script:ApiInstallDir = Join-Path ${env:ProgramFiles} "Heimdall\Api"
 $script:LogPath = $null
 $script:UiLogBox = $null
 $script:UiStatus = $null
@@ -89,6 +101,23 @@ function Initialize-HeimdallLogging {
     }
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $script:LogPath = Join-Path $script:LogRoot "$Prefix-$stamp.log"
+    # Best-effort local agent snapshot for the log header (UI banner runs after controls exist).
+    $localAgentLine = "Local client: (not checked yet)"
+    try {
+        $exe = Join-Path $script:AgentInstallDir "Heimdall.Agent.exe"
+        if (Test-Path -LiteralPath $exe) {
+            $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+            $pv = if ($vi.ProductVersion) { $vi.ProductVersion.Trim() } else { "?" }
+            $built = (Get-Item -LiteralPath $exe).LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss")
+            $localAgentLine = "Local client: version $pv | build $built"
+        }
+        else {
+            $localAgentLine = "Local client: not installed ($exe)"
+        }
+    }
+    catch {
+        $localAgentLine = "Local client: read failed ($($_.Exception.Message))"
+    }
     $header = @"
 
 ================================================================
@@ -100,6 +129,7 @@ OS: $([Environment]::OSVersion.VersionString)
 ScriptDir: $($script:ScriptDir)
 PackedLayout: $($script:IsPackedLayout)
 RepoRoot: $($script:RepoRoot)
+$localAgentLine
 Started: $(Get-Date -Format "yyyy-MM-dd HH:mm:ss")
 
 "@
@@ -118,9 +148,18 @@ function Write-HeimdallLog {
     if ($script:LogPath) {
         Add-Content -Path $script:LogPath -Value $line -Encoding UTF8
     }
+    # Stable file the WPF Launch Control always follows (ActionOnly creates a new stamped log each run).
+    try {
+        $live = Join-Path $script:LogRoot "launch-control-live.log"
+        if (-not (Test-Path -LiteralPath $script:LogRoot)) {
+            New-Item -ItemType Directory -Path $script:LogRoot -Force | Out-Null
+        }
+        Add-Content -LiteralPath $live -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+    catch { }
     if ($script:UiLogBox -and -not $script:UiLogBox.IsDisposed) {
         $color = switch ($Level) {
-            "OK"    { [System.Drawing.Color]::DarkGreen }
+            "OK"    { [System.Drawing.Color]::FromArgb(143, 219, 168) } # light green #8FDBA8
             "WARN"  { [System.Drawing.Color]::DarkGoldenrod }
             "ERROR" { [System.Drawing.Color]::Firebrick }
             "STEP"  { [System.Drawing.Color]::DarkBlue }
@@ -242,7 +281,7 @@ function Set-HeimdallServiceStatusLabel {
     }
     $Label.Text = $info.StatusText
     $Label.ForeColor = switch ($info.StatusText) {
-        "Running" { [System.Drawing.Color]::DarkGreen }
+        "Running" { [System.Drawing.Color]::FromArgb(143, 219, 168) } # light green #8FDBA8
         "Stopped" { [System.Drawing.Color]::Firebrick }
         default { [System.Drawing.Color]::DarkGoldenrod }
     }
@@ -341,17 +380,133 @@ function Invoke-HeimdallServiceControl {
 function Wait-ProcessWithUiPump {
     param(
         [Parameter(Mandatory = $true)][System.Diagnostics.Process]$Process,
-        [string]$StatusText = ""
+        [string]$StatusText = "",
+        [int]$TimeoutSec = 0,
+        [string]$SuccessLogPattern = "",
+        [string]$LogDir = "",
+        [datetime]$MinLogWriteTime = [datetime]::MinValue,
+        # Prefer this single session file (never republish-api-deploy.log).
+        [string]$SessionLogPath = "",
+        # When set, mirror big-ticket republish lines into Write-HeimdallLog (Launch Control console).
+        [switch]$MirrorRepublishLog
     )
     if ($StatusText) { Set-UiStatus $StatusText }
+    $deadline = if ($TimeoutSec -gt 0) { (Get-Date).AddSeconds($TimeoutSec) } else { $null }
+    $sawLogSuccess = $false
+    $logSuccessSince = $null
+    $minLog = $MinLogWriteTime
+    if ($minLog -eq [datetime]::MinValue -and $Process.StartTime) {
+        $minLog = $Process.StartTime.AddSeconds(-2)
+    }
+    $mirrorOffset = 0
+    $mirrorPath = $null
+    $mirrored = @{}
+
     while ($Process -and -not $Process.HasExited) {
         [System.Windows.Forms.Application]::DoEvents()
-        Start-Sleep -Milliseconds 150
+
+        $latestLog = $null
+        if ($SessionLogPath -and (Test-Path -LiteralPath $SessionLogPath)) {
+            $latestLog = Get-Item -LiteralPath $SessionLogPath -ErrorAction SilentlyContinue
+        }
+        elseif ($LogDir -and (Test-Path -LiteralPath $LogDir)) {
+            # Timestamped session logs only — exclude cumulative republish-api-deploy.log
+            # (that file matches republish-api-*.log and is always newest).
+            $latestLog = Get-ChildItem -LiteralPath $LogDir -Filter "republish-api-*.log" -ErrorAction SilentlyContinue |
+                Where-Object {
+                    $_.Name -match '^republish-api-\d{8}-\d{6}\.log$' -and
+                    $_.LastWriteTime -ge $minLog
+                } |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object -First 1
+        }
+
+        if ($latestLog) {
+            if ($mirrorPath -ne $latestLog.FullName) {
+                $mirrorPath = $latestLog.FullName
+                $mirrorOffset = 0
+                if ($MirrorRepublishLog) {
+                    Write-HeimdallLog ("Republish log: " + $mirrorPath) -Level INFO
+                }
+            }
+
+            if ($MirrorRepublishLog -and $mirrorPath) {
+                try {
+                    $fs = [System.IO.File]::Open($mirrorPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                    try {
+                        if ($mirrorOffset -gt $fs.Length) { $mirrorOffset = 0 }
+                        $fs.Position = $mirrorOffset
+                        $sr = New-Object System.IO.StreamReader($fs)
+                        while ($null -ne ($raw = $sr.ReadLine())) {
+                            $mirrorOffset = $fs.Position
+                            # Big-ticket only: STEP/OK/ERROR/WARN + a few INFO milestones.
+                            if ($raw -notmatch '\[(STEP|OK|ERROR|WARN)\]' `
+                                -and $raw -notmatch '(?i)(Publishing API to|Robocopy|Starting HeimdallApi|Estimated redeploy|Progress window skipped|Project:)') {
+                                continue
+                            }
+                            # Strip leading [HH:mm:ss] [LEVEL] so Write-HeimdallLog adds its own stamp.
+                            $msg = $raw
+                            $lvl = "INFO"
+                            if ($raw -match '^\[[^\]]+\]\s+\[(STEP|OK|ERROR|WARN|INFO)\]\s*(.*)$') {
+                                $lvl = $Matches[1]
+                                $msg = $Matches[2]
+                            }
+                            $key = "$lvl|$msg"
+                            if ($mirrored.ContainsKey($key)) { continue }
+                            $mirrored[$key] = $true
+                            if ($lvl -notin @("STEP", "OK", "ERROR", "WARN", "INFO", "ASK")) { $lvl = "INFO" }
+                            Write-HeimdallLog $msg -Level $lvl
+                            if ($lvl -eq "STEP") { Set-UiStatus $msg }
+                        }
+                    }
+                    finally {
+                        $fs.Dispose()
+                    }
+                }
+                catch { }
+            }
+
+            if ($SuccessLogPattern -and -not $sawLogSuccess) {
+                if (Select-String -LiteralPath $latestLog.FullName -Pattern $SuccessLogPattern -Quiet -ErrorAction SilentlyContinue) {
+                    $sawLogSuccess = $true
+                    $logSuccessSince = Get-Date
+                    Set-UiStatus "Redeploy succeeded in log — finishing up..."
+                }
+            }
+        }
+
+        # If the log already says OK but the elevated host hangs on UI, don't wait forever.
+        if ($sawLogSuccess -and $logSuccessSince -and ((Get-Date) - $logSuccessSince).TotalSeconds -ge 15) {
+            Write-HeimdallLog "Republish log already shows success; child process still running after 15s — continuing" -Level WARN
+            try {
+                if (-not $Process.HasExited) { Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue }
+            }
+            catch { }
+            return 0
+        }
+
+        if ($deadline -and (Get-Date) -ge $deadline) {
+            Write-HeimdallLog "Timed out waiting for process PID $($Process.Id) after ${TimeoutSec}s (HasExited=$($Process.HasExited))" -Level WARN
+            return -2
+        }
+        Start-Sleep -Milliseconds 200
     }
     if ($Process) {
-        $Process.Refresh()
-        return $Process.ExitCode
+        try {
+            $Process.Refresh()
+            # Elevated RunAs children sometimes expose ExitCode as $null even after exit.
+            if ($null -eq $Process.ExitCode) {
+                if ($sawLogSuccess) { return 0 }
+                return -1
+            }
+            return [int]$Process.ExitCode
+        }
+        catch {
+            if ($sawLogSuccess) { return 0 }
+            return -1
+        }
     }
+    if ($sawLogSuccess) { return 0 }
     return -1
 }
 
@@ -363,12 +518,26 @@ function Invoke-LaunchControlAction {
         & $Action
     }
     catch {
-        Write-HeimdallLog "Setup action failed: $($_.Exception.Message)" -Level ERROR
+        $err = $_
+        $detail = $err.Exception.Message
+        if ($err.InvocationInfo -and $err.InvocationInfo.PositionMessage) {
+            $detail = "$detail`r`n$($err.InvocationInfo.PositionMessage)"
+        }
+        if ($err.ScriptStackTrace) {
+            $detail = "$detail`r`n--- stack ---`r`n$($err.ScriptStackTrace)"
+        }
+        Write-HeimdallLog "Setup action failed: $($err.Exception.Message)" -Level ERROR
+        if ($err.InvocationInfo -and $err.InvocationInfo.PositionMessage) {
+            Write-HeimdallLog ($err.InvocationInfo.PositionMessage.Trim()) -Level ERROR
+        }
+        if ($err.ScriptStackTrace) {
+            Write-HeimdallLog ("Stack: " + ($err.ScriptStackTrace -replace "`r?`n", " | ")) -Level ERROR
+        }
         [System.Windows.Forms.MessageBox]::Show(
-            "An error occurred:`r`n$($_.Exception.Message)`r`n`r`nLog: $($script:LogPath)",
+            "An error occurred:`r`n$($err.Exception.Message)`r`n`r`nLog: $($script:LogPath)",
             "Heimdall Setup",
-            "OK",
-            "Error") | Out-Null
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
     }
     finally {
         Set-LaunchControlBusy -Busy $false
@@ -440,6 +609,34 @@ function Read-LocalPackVersion {
             }
         }
     }
+    return $null
+}
+
+function Get-ClientPackTempFolderName {
+    <#
+    Temp deposit/push folder: Heimdall-Client-v{version} or Heimdall-Client-v{version}-{yyyyMMdd-HHmmss}.
+    Build output dist\Heimdall-Client stays unversioned.
+    #>
+    param(
+        [string]$ProductVersion,
+        [switch]$WithTimestamp
+    )
+    $v = if ([string]::IsNullOrWhiteSpace($ProductVersion)) { "unknown" } else { "$ProductVersion".Trim() }
+    $v = $v -replace '[<>:"/\\|?*\x00-\x1F]', '-'
+    $v = $v.Trim().TrimEnd('.', ' ')
+    if ([string]::IsNullOrWhiteSpace($v)) { $v = "unknown" }
+    $name = "Heimdall-Client-v$v"
+    if ($WithTimestamp) {
+        $name += "-" + (Get-Date -Format "yyyyMMdd-HHmmss")
+    }
+    return $name
+}
+
+function Get-LocalPackProductVersionString {
+    $ver = Read-LocalPackVersion
+    if ($null -eq $ver) { return $null }
+    if ($ver.productVersion) { return [string]$ver.productVersion }
+    if ($ver.ProductVersion) { return [string]$ver.ProductVersion }
     return $null
 }
 
@@ -743,6 +940,134 @@ Log: $checkLogPath
         Write-CheckLine "HeimdallAgent service: $($svc.Status) (StartType=$($svc.StartType))" -Level WARN
     }
 
+    # 1b. Durable install lock / stage / LKG (Phase 1 + Phase 2)
+    Write-CheckLine "1b. Install lock / stage / LKG state" -Level STEP
+    $updateRoot = Join-Path $env:ProgramData "Heimdall\update"
+    $lockPath = Join-Path $updateRoot "install.lock"
+    $statePath = Join-Path $updateRoot "install-state.json"
+    $lkgExe = Join-Path $updateRoot "lkg\Heimdall.Agent.exe"
+    $lkgPresent = Test-Path -LiteralPath $lkgExe
+    if ($lkgPresent) {
+        Write-CheckLine "LKG present: $updateRoot\lkg" -Level OK
+    }
+    else {
+        Write-CheckLine "LKG absent (no %ProgramData%\Heimdall\update\lkg yet — created after first successful Phase 2 install)" -Level INFO
+    }
+    if (Test-Path -LiteralPath $lockPath) {
+        $lockAgeMin = [Math]::Round(((Get-Date) - (Get-Item -LiteralPath $lockPath).LastWriteTime).TotalMinutes, 1)
+        $lockPid = $null
+        $lockStarted = $null
+        try {
+            foreach ($line in Get-Content -LiteralPath $lockPath -ErrorAction Stop) {
+                if ($line -match '^pid=(\d+)') { $lockPid = [int]$Matches[1] }
+                if ($line -match '^startedUtc=(.+)$') { $lockStarted = $Matches[1].Trim() }
+            }
+        }
+        catch { }
+        $ownerAlive = $false
+        if ($lockPid) {
+            $ownerAlive = [bool](Get-Process -Id $lockPid -ErrorAction SilentlyContinue)
+        }
+        $stage = $null
+        $rolledBack = $false
+        if (Test-Path -LiteralPath $statePath) {
+            try {
+                $st = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+                $stage = [string]$st.stage
+                if ($st.PSObject.Properties.Name -contains "rolledBack") {
+                    $rolledBack = [bool]$st.rolledBack
+                }
+                elseif ($stage -eq "rolled-back") {
+                    $rolledBack = $true
+                }
+            }
+            catch { }
+        }
+        $stageTxt = if ($stage) { " stage=$stage" } else { "" }
+        if ($rolledBack) { $stageTxt += " rolledBack=true" }
+        $ownerTxt = if ($lockPid) { " pid=$lockPid alive=$ownerAlive" } else { "" }
+        if (-not $svc) {
+            Write-CheckLine "STALE INSTALL STATE: install.lock present (age ${lockAgeMin}m$ownerTxt$stageTxt) and HeimdallAgent is NOT INSTALLED — incomplete install; re-run Install.lnk / silent pack or clear lock after repair." -Level ERROR
+        }
+        elseif ($lockAgeMin -ge 30 -and -not $ownerAlive) {
+            Write-CheckLine "Stale install.lock (age ${lockAgeMin}m$ownerTxt$stageTxt) — prior install may have crashed; service is $($svc.Status). Clear lock under $updateRoot after verifying agent." -Level WARN
+        }
+        elseif ($ownerAlive) {
+            Write-CheckLine "Install in progress: install.lock held$ownerTxt$stageTxt (age ${lockAgeMin}m)" -Level WARN
+        }
+        else {
+            Write-CheckLine "install.lock present (age ${lockAgeMin}m$ownerTxt$stageTxt) — install may still be settling" -Level WARN
+        }
+    }
+    elseif (Test-Path -LiteralPath $statePath) {
+        try {
+            $st = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+            $stage = [string]$st.stage
+            $rolledBack = $false
+            if ($st.PSObject.Properties.Name -contains "rolledBack") {
+                $rolledBack = [bool]$st.rolledBack
+            }
+            elseif ($stage -eq "rolled-back") {
+                $rolledBack = $true
+            }
+            if ($rolledBack -or $stage -eq "rolled-back") {
+                if ($svc -and $svc.Status -eq "Running") {
+                    Write-CheckLine "ROLLED BACK: prior install failed; agent restored from LKG and is Running (stage=$stage). Safe to re-run install when ready." -Level WARN
+                }
+                else {
+                    Write-CheckLine "ROLLED BACK state present but HeimdallAgent is not Running (stage=$stage) — investigate or re-run install." -Level ERROR
+                }
+            }
+            else {
+                Write-CheckLine "install-state.json present without lock (stage=$stage) — leftover from failed install" -Level WARN
+            }
+        }
+        catch {
+            Write-CheckLine "install-state.json present but unreadable" -Level WARN
+        }
+    }
+    else {
+        Write-CheckLine "No durable install.lock (install idle)" -Level OK
+    }
+
+    # 1c. Phase 3 heal watchdog (optional add-on)
+    Write-CheckLine "1c. Self-heal watchdog (HeimdallAgentHeal)" -Level STEP
+    $healTaskName = "HeimdallAgentHeal"
+    $healScript = Join-Path $env:ProgramData "Heimdall\heal\Heimdall-AgentHeal.ps1"
+    $healRegistered = $false
+    try {
+        $null = Get-ScheduledTask -TaskName $healTaskName -ErrorAction Stop
+        $healRegistered = $true
+    }
+    catch { }
+    if ($healRegistered) {
+        Write-CheckLine "HeimdallAgentHeal scheduled task: REGISTERED (SYSTEM, ~15m + AtStartup)" -Level OK
+        if (Test-Path -LiteralPath $healScript) {
+            Write-CheckLine "Heal script: $healScript" -Level INFO
+        }
+        else {
+            Write-CheckLine "Heal task registered but script missing at $healScript — re-run Install with add-on checked, or silent update will refresh if task present" -Level WARN
+        }
+        $healLogs = @(Get-ChildItem -LiteralPath $script:LogRoot -Filter "heal-*.log" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+        if ($healLogs.Count -gt 0) {
+            $hl = $healLogs[0]
+            Write-CheckLine "Latest heal log: $($hl.FullName) ($([Math]::Round(((Get-Date) - $hl.LastWriteTime).TotalHours, 1))h ago)" -Level INFO
+            try {
+                $tail = @(Get-Content -LiteralPath $hl.FullName -Tail 5 -ErrorAction Stop)
+                foreach ($line in $tail) {
+                    Write-CheckLine "  heal> $line" -Level INFO
+                }
+            }
+            catch { }
+        }
+        else {
+            Write-CheckLine "No heal-*.log yet under $script:LogRoot (task may not have run)" -Level INFO
+        }
+    }
+    else {
+        Write-CheckLine "HeimdallAgentHeal: not registered (optional install add-on; default off)" -Level INFO
+    }
+
     # 2. appsettings.json
     Write-CheckLine "2. Agent appsettings.json" -Level STEP
     $settings = Read-AgentAppSettingsFromDisk
@@ -899,7 +1224,9 @@ function Show-InputForm {
     $form.MaximizeBox = $false
     $form.MinimizeBox = $false
     $form.Width = 560
-    $form.Height = 160 + (40 * $Fields.Count)
+    $promptLines = @($Prompt -split "`r?`n").Count
+    $promptHeight = [Math]::Max(48, [Math]::Min(160, 18 + (18 * $promptLines)))
+    $form.Height = 120 + $promptHeight + (40 * $Fields.Count)
     $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
 
     $lbl = New-Object System.Windows.Forms.Label
@@ -907,11 +1234,11 @@ function Show-InputForm {
     $lbl.Left = 16
     $lbl.Top = 12
     $lbl.Width = 520
-    $lbl.Height = 48
+    $lbl.Height = $promptHeight
     $form.Controls.Add($lbl)
 
     $boxes = @{}
-    $y = 68
+    $y = 16 + $promptHeight
     foreach ($key in $Fields.Keys) {
         $fl = New-Object System.Windows.Forms.Label
         $fl.Text = $key
@@ -1078,8 +1405,8 @@ function ConvertTo-PushHostList {
     param([string]$RawText)
     if ([string]::IsNullOrWhiteSpace($RawText)) { return @() }
     $parts = $RawText -split '[,;\r\n]+'
-    $result = New-Object System.Collections.Generic.List[string]
-    $seen = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    $result = New-Object System.Collections.ArrayList
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($p in $parts) {
         $h = $p.Trim().TrimEnd('\')
         if ([string]::IsNullOrWhiteSpace($h)) { continue }
@@ -1090,7 +1417,7 @@ function ConvertTo-PushHostList {
             [void]$result.Add($h)
         }
     }
-    return @($result)
+    return @($result.ToArray())
 }
 
 function Get-PushHosts {
@@ -1253,6 +1580,60 @@ function Get-PushGroupsForHost {
         if (@($g.hosts) -contains $TargetHost) { $names += $g.name }
     }
     return $names
+}
+
+function Get-PushHostIpSortInfo {
+    <#
+    Sort key for push-dialog host lists: IPv4 literals (and best-effort DNS A records) ascending,
+    then hostnames without a resolvable IPv4 alphabetically. Avoids long DNS hangs via try/catch only.
+    #>
+    param([Parameter(Mandatory)][string]$HostName)
+    $h = $HostName.Trim()
+    $nameKey = $h.ToUpperInvariant()
+    [System.Net.IPAddress]$ipObj = $null
+    if ([System.Net.IPAddress]::TryParse($h, [ref]$ipObj) -and $ipObj.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+        $bytes = $ipObj.GetAddressBytes()
+        $ipKey = ([uint64]$bytes[0] -shl 24) + ([uint64]$bytes[1] -shl 16) + ([uint64]$bytes[2] -shl 8) + [uint64]$bytes[3]
+        return [pscustomobject]@{ HasIp = $true; IpKey = $ipKey; NameKey = $nameKey; IpText = $ipObj.ToString() }
+    }
+    try {
+        $addrs = @([System.Net.Dns]::GetHostAddresses($h) | Where-Object {
+                $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork
+            })
+        if ($addrs.Count -gt 0) {
+            $pick = $addrs | Sort-Object {
+                $b = $_.GetAddressBytes()
+                ([uint64]$b[0] -shl 24) + ([uint64]$b[1] -shl 16) + ([uint64]$b[2] -shl 8) + [uint64]$b[3]
+            } | Select-Object -First 1
+            $bytes = $pick.GetAddressBytes()
+            $ipKey = ([uint64]$bytes[0] -shl 24) + ([uint64]$bytes[1] -shl 16) + ([uint64]$bytes[2] -shl 8) + [uint64]$bytes[3]
+            return [pscustomobject]@{ HasIp = $true; IpKey = $ipKey; NameKey = $nameKey; IpText = $pick.ToString() }
+        }
+    }
+    catch { }
+    return [pscustomobject]@{ HasIp = $false; IpKey = [uint64]::MaxValue; NameKey = $nameKey; IpText = $null }
+}
+
+function Sort-PushHostNamesByIp {
+    param([object[]]$HostNames)
+    $decorated = New-Object System.Collections.ArrayList
+    foreach ($hRaw in @($HostNames)) {
+        $h = [string]$hRaw
+        if ([string]::IsNullOrWhiteSpace($h)) { continue }
+        $info = Get-PushHostIpSortInfo -HostName $h
+        [void]$decorated.Add([pscustomobject]@{
+            Host    = $h
+            HasIp   = $info.HasIp
+            IpKey   = $info.IpKey
+            NameKey = $info.NameKey
+            IpText  = $info.IpText
+        })
+    }
+    return @(
+        $decorated |
+            Sort-Object @{ Expression = { -not $_.HasIp } }, @{ Expression = 'IpKey' }, @{ Expression = 'NameKey' } |
+            ForEach-Object { $_.Host }
+    )
 }
 
 function Resolve-RemoteLogsUncPath {
@@ -1418,6 +1799,282 @@ function Get-LocalClientPackFolderForPush {
     return $null
 }
 
+function Get-PackZipShareSettings {
+    $path = $script:PackZipShareSettingsFile
+    if (-not (Test-Path -LiteralPath $path)) {
+        return [pscustomobject]@{ SharePath = $script:PackZipShareDefault }
+    }
+    try {
+        $raw = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        $share = [string]$raw.SharePath
+        if ([string]::IsNullOrWhiteSpace($share)) { $share = $script:PackZipShareDefault }
+        return [pscustomobject]@{ SharePath = $share.Trim() }
+    }
+    catch {
+        return [pscustomobject]@{ SharePath = $script:PackZipShareDefault }
+    }
+}
+
+function Save-PackZipShareSettings {
+    param([Parameter(Mandatory)][string]$SharePath)
+    $dir = Split-Path -Parent $script:PackZipShareSettingsFile
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    $payload = [pscustomobject]@{
+        SharePath = $SharePath.Trim()
+        UpdatedUtc = (Get-Date).ToUniversalTime().ToString("o")
+    }
+    ($payload | ConvertTo-Json) | Set-Content -LiteralPath $script:PackZipShareSettingsFile -Encoding UTF8
+}
+
+function Get-ClientPackZipFileName {
+    param([string]$ProductVersion)
+    $leaf = Get-ClientPackTempFolderName -ProductVersion $ProductVersion
+    return "$leaf.zip"
+}
+
+function Ensure-LocalVersionedClientPackZip {
+    <#
+    Builds dist\Heimdall-Client-v{version}.zip from the local pack folder (or returns existing).
+    Does not overwrite an existing zip of the same name beside the pack (reuse if present and newer-ish).
+    Returns: ZipPath, ZipFileName, ProductVersion, Created (bool), Message
+    #>
+    param([string]$LocalPack)
+    if (-not $LocalPack -or -not (Test-Path -LiteralPath $LocalPack)) {
+        return [pscustomobject]@{
+            ZipPath = $null; ZipFileName = $null; ProductVersion = $null
+            Created = $false; Message = "No local pack folder."
+        }
+    }
+    $ver = Get-LocalPackProductVersionString
+    if (-not $ver) {
+        $verFile = Join-Path $LocalPack "VERSION.json"
+        if (Test-Path -LiteralPath $verFile) {
+            try {
+                $vj = Get-Content -Raw -LiteralPath $verFile | ConvertFrom-Json
+                if ($vj.productVersion) { $ver = [string]$vj.productVersion }
+            }
+            catch { }
+        }
+    }
+    if (-not $ver) { $ver = "unknown" }
+    $zipName = Get-ClientPackZipFileName -ProductVersion $ver
+    $zipDir = Split-Path -Parent $LocalPack
+    if ([string]::IsNullOrWhiteSpace($zipDir)) { $zipDir = $LocalPack }
+    $zipPath = Join-Path $zipDir $zipName
+
+    if (Test-Path -LiteralPath $zipPath) {
+        Write-HeimdallLog "Pack zip already beside pack: $zipPath (reuse)" -Level INFO
+        return [pscustomobject]@{
+            ZipPath = $zipPath; ZipFileName = $zipName; ProductVersion = $ver
+            Created = $false; Message = "Reusing existing $zipName"
+        }
+    }
+
+    Write-HeimdallLog "Creating versioned pack zip: $zipPath" -Level STEP
+    try {
+        if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+        Compress-Archive -Path (Join-Path $LocalPack '*') -DestinationPath $zipPath -CompressionLevel Optimal
+        if (-not (Test-Path -LiteralPath $zipPath)) {
+            return [pscustomobject]@{
+                ZipPath = $null; ZipFileName = $zipName; ProductVersion = $ver
+                Created = $false; Message = "Compress-Archive did not create $zipPath"
+            }
+        }
+        return [pscustomobject]@{
+            ZipPath = $zipPath; ZipFileName = $zipName; ProductVersion = $ver
+            Created = $true; Message = "Created $zipName"
+        }
+    }
+    catch {
+        return [pscustomobject]@{
+            ZipPath = $null; ZipFileName = $zipName; ProductVersion = $ver
+            Created = $false; Message = $_.Exception.Message
+        }
+    }
+}
+
+function Push-ClientPackZipToNetworkShare {
+    Write-HeimdallLog "Push pack zip to network share" -Level STEP
+    Set-UiSteps @(
+        '[ ] 1. Resolve local pack + versioned zip (Heimdall-Client-v{version}.zip)',
+        '[ ] 2. Choose network share folder',
+        '[ ] 3. Copy zip if missing (never overwrite)'
+    )
+    Set-UiStatus "Push pack zip to share..."
+
+    $localPack = Get-LocalClientPackFolderForPush
+    if (-not $localPack) {
+        if (-not $script:IsPackedLayout -and $script:RepoRoot) {
+            $r = [System.Windows.Forms.MessageBox]::Show(
+                "No local client pack found (dist\Heimdall-Client).`r`n`r`nCreate the client pack now?",
+                "Client pack required",
+                [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
+                [System.Windows.Forms.MessageBoxIcon]::Question)
+            if ($r -eq [System.Windows.Forms.DialogResult]::Cancel) {
+                Write-HeimdallLog "Push zip cancelled (no pack)." -Level WARN
+                return
+            }
+            if ($r -eq [System.Windows.Forms.DialogResult]::Yes) {
+                $packed = Start-GuidedPack -OfferInstallAfter:$false
+                if (-not $packed) { return }
+                $localPack = Get-LocalClientPackFolderForPush
+            }
+        }
+        if (-not $localPack) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "No local pack to zip. Create client pack first.",
+                "No pack",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+            return
+        }
+    }
+
+    $zipInfo = Ensure-LocalVersionedClientPackZip -LocalPack $localPack
+    if (-not $zipInfo.ZipPath) {
+        Write-HeimdallLog "Pack zip failed: $($zipInfo.Message)" -Level ERROR
+        Update-UiStep 0 "[X] 1. Could not build versioned zip"
+        [System.Windows.Forms.MessageBox]::Show(
+            "Could not build versioned zip.`r`n`r`n$($zipInfo.Message)",
+            "Zip failed",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        return
+    }
+    Write-HeimdallLog $zipInfo.Message -Level OK
+    Update-UiStep 0 "[OK] 1. Pack + $($zipInfo.ZipFileName)"
+
+    $settings = Get-PackZipShareSettings
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = "Push pack zip to network share"
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.Width = 640
+    $form.Height = 220
+    $form.Font = New-Object System.Drawing.Font("Segoe UI", [single]9)
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Left = 16; $lbl.Top = 16; $lbl.Width = 600; $lbl.Height = 40
+    $lbl.Text = "Copies $($zipInfo.ZipFileName) only (not the unpacked folder). Non-destructive: if that file already exists on the share, the copy is skipped."
+    $form.Controls.Add($lbl)
+
+    $pathLbl = New-Object System.Windows.Forms.Label
+    $pathLbl.Text = "Share folder (UNC or drive path):"
+    $pathLbl.Left = 16; $pathLbl.Top = 64; $pathLbl.Width = 400; $pathLbl.Height = 18
+    $form.Controls.Add($pathLbl)
+
+    $pathBox = New-Object System.Windows.Forms.TextBox
+    $pathBox.Left = 16; $pathBox.Top = 86; $pathBox.Width = 500; $pathBox.Height = 24
+    $pathBox.Text = $settings.SharePath
+    $form.Controls.Add($pathBox)
+
+    $browseBtn = New-Object System.Windows.Forms.Button
+    $browseBtn.Text = "Browse..."
+    $browseBtn.Left = 526; $browseBtn.Top = 84; $browseBtn.Width = 80; $browseBtn.Height = 28
+    $browseBtn.Add_Click({
+        $fb = New-Object System.Windows.Forms.FolderBrowserDialog
+        $fb.Description = "Choose network share folder for client pack zips"
+        $fb.ShowNewFolderButton = $true
+        if ($pathBox.Text -and (Test-Path -LiteralPath $pathBox.Text)) {
+            $fb.SelectedPath = $pathBox.Text
+        }
+        if ($fb.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $pathBox.Text = $fb.SelectedPath
+        }
+    })
+    $form.Controls.Add($browseBtn)
+
+    $okBtn = New-Object System.Windows.Forms.Button
+    $okBtn.Text = "Copy zip"
+    $okBtn.Left = 426; $okBtn.Top = 130; $okBtn.Width = 90; $okBtn.Height = 30
+    $okBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $form.AcceptButton = $okBtn
+    $form.Controls.Add($okBtn)
+
+    $cancelBtn = New-Object System.Windows.Forms.Button
+    $cancelBtn.Text = "Cancel"
+    $cancelBtn.Left = 526; $cancelBtn.Top = 130; $cancelBtn.Width = 80; $cancelBtn.Height = 30
+    $cancelBtn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.CancelButton = $cancelBtn
+    $form.Controls.Add($cancelBtn)
+
+    $result = $form.ShowDialog()
+    if ($result -ne [System.Windows.Forms.DialogResult]::OK) {
+        Write-HeimdallLog "Push zip cancelled." -Level WARN
+        return
+    }
+
+    $share = $pathBox.Text.Trim().TrimEnd('\')
+    if ([string]::IsNullOrWhiteSpace($share)) {
+        [System.Windows.Forms.MessageBox]::Show(
+            "Enter a share folder path.",
+            "Missing path",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        return
+    }
+
+    Update-UiStep 1 "[OK] 2. Share: $share"
+    Save-PackZipShareSettings -SharePath $share
+    Write-HeimdallLog "Push zip target share: $share" -Level INFO
+
+    try {
+        if (-not (Test-Path -LiteralPath $share)) {
+            New-Item -ItemType Directory -Path $share -Force | Out-Null
+            Write-HeimdallLog "Created share folder: $share" -Level INFO
+        }
+    }
+    catch {
+        Write-HeimdallLog "Cannot access/create share: $($_.Exception.Message)" -Level ERROR
+        Update-UiStep 2 "[X] 3. Share unavailable"
+        [System.Windows.Forms.MessageBox]::Show(
+            "Cannot access share folder:`r`n$share`r`n`r`n$($_.Exception.Message)",
+            "Share unavailable",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        return
+    }
+
+    $dest = Join-Path $share $zipInfo.ZipFileName
+    Write-HeimdallLog "Copying $($zipInfo.ZipPath) → $dest" -Level INFO
+
+    if (Test-Path -LiteralPath $dest) {
+        $msg = "Cannot copy — $($zipInfo.ZipFileName) already exists at:`r`n$dest`r`n`r`nNon-destructive copy; repack (new version) to publish a new zip name, or delete the existing file first."
+        Write-HeimdallLog "Cannot copy $($zipInfo.ZipFileName) — already exists at $dest" -Level WARN
+        Update-UiStep 2 "[!] 3. Already exists — skipped (non-destructive)"
+        [System.Windows.Forms.MessageBox]::Show(
+            $msg,
+            "Already exists",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        return
+    }
+
+    try {
+        Copy-Item -LiteralPath $zipInfo.ZipPath -Destination $dest -ErrorAction Stop
+        Write-HeimdallLog "Copied $($zipInfo.ZipFileName) across to $dest" -Level OK
+        Update-UiStep 2 "[OK] 3. Copied $($zipInfo.ZipFileName)"
+        [System.Windows.Forms.MessageBox]::Show(
+            "Copied $($zipInfo.ZipFileName) across to:`r`n$dest",
+            "Copy complete",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+    }
+    catch {
+        Write-HeimdallLog "Copy failed: $($_.Exception.Message)" -Level ERROR
+        Update-UiStep 2 "[X] 3. Copy failed"
+        [System.Windows.Forms.MessageBox]::Show(
+            "Copy failed:`r`n$($_.Exception.Message)",
+            "Copy failed",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    }
+}
+
 function Push-ClientPackToSingleHost {
     <#
     Copies (or opens, if no local pack) the client pack to one remote admin share. Pure logic — no
@@ -1435,9 +2092,20 @@ function Push-ClientPackToSingleHost {
 
     $adminRoot = "\\$hostNorm\C$"
     $dropRoot = "\\$hostNorm\C$\Temp"
-    $dropFolder = "\\$hostNorm\C$\Temp\Heimdall-Client"
+    $packVer = Get-LocalPackProductVersionString
+    if (-not $packVer -and $LocalPack) {
+        $verFile = Join-Path $LocalPack "VERSION.json"
+        if (Test-Path -LiteralPath $verFile) {
+            try {
+                $vj = Get-Content -Raw -Path $verFile | ConvertFrom-Json
+                if ($vj.productVersion) { $packVer = [string]$vj.productVersion }
+            } catch { }
+        }
+    }
+    $dropLeaf = Get-ClientPackTempFolderName -ProductVersion $packVer
+    $dropFolder = Join-Path $dropRoot $dropLeaf
 
-    Write-HeimdallLog "Push target: $hostNorm adminRoot=$adminRoot" -Level INFO
+    Write-HeimdallLog "Push target: $hostNorm adminRoot=$adminRoot drop=$dropFolder" -Level INFO
     if (-not (Test-Path -LiteralPath $adminRoot)) {
         Write-HeimdallLog "Admin share unreachable: $adminRoot" -Level ERROR
         return [pscustomobject]@{
@@ -1455,11 +2123,23 @@ function Push-ClientPackToSingleHost {
             if (-not (Test-Path -LiteralPath $dropRoot)) {
                 New-Item -ItemType Directory -Path $dropRoot -Force | Out-Null
             }
-            if (-not (Test-Path -LiteralPath $dropFolder)) {
-                New-Item -ItemType Directory -Path $dropFolder -Force | Out-Null
+            # Wipe remote drop first so stale pack files (old payload, VERSION.json, shortcuts)
+            # cannot linger when the new pack is smaller or renamed. Fresh copy = current pack.
+            # Also clear legacy bare C:\Temp\Heimdall-Client if present.
+            $legacyDrop = Join-Path $dropRoot "Heimdall-Client"
+            foreach ($wipe in @($dropFolder, $legacyDrop) | Select-Object -Unique) {
+                if (-not (Test-Path -LiteralPath $wipe)) { continue }
+                Write-HeimdallLog "Deleting existing remote drop before copy: $wipe" -Level STEP
+                Set-UiStatus "Clearing $(Split-Path $wipe -Leaf) on $hostNorm ..."
+                Remove-Item -LiteralPath $wipe -Recurse -Force -ErrorAction Stop
+                if (Test-Path -LiteralPath $wipe) {
+                    throw "Could not fully delete $wipe (file in use?). Close Install.lnk / Explorer on $hostNorm and retry."
+                }
+                Write-HeimdallLog "Remote drop cleared: $wipe" -Level OK
             }
+            New-Item -ItemType Directory -Path $dropFolder -Force | Out-Null
             Write-HeimdallLog "Copying pack from $LocalPack to $dropFolder" -Level STEP
-            Set-UiStatus "Copying Heimdall-Client to $hostNorm ..."
+            Set-UiStatus "Copying $dropLeaf to $hostNorm ..."
             $robolog = Join-Path $env:TEMP ("heimdall-push-" + ($hostNorm -replace '[\\/:*?"<>|]', '-') + "-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".log")
             $p = Start-Process -FilePath "robocopy.exe" -ArgumentList @(
                 $LocalPack,
@@ -1680,14 +2360,16 @@ function Show-ManagePushGroupsDialog {
 function Push-ClientPackToMachine {
     Write-HeimdallLog "Push client pack to remote PC(s)" -Level STEP
     Set-UiSteps @(
-        "[ ] 1. Choose target(s) — ad-hoc list, remembered hosts, and/or groups",
-        "[ ] 2. Reach \\HOST\C$ for each target",
-        "[ ] 3. Copy Heimdall-Client (if pack ready)",
-        "[ ] 4. Summarize results"
+        '[ ] 1. Choose target(s) - ad-hoc list, remembered hosts, and/or groups',
+        '[ ] 2. Reach \\HOST\C$ for each target',
+        '[ ] 3. Copy Heimdall-Client (if pack ready)',
+        '[ ] 4. Summarize results'
     )
     Set-UiStatus "Push client pack..."
 
+    Write-HeimdallLog "Push: resolving local pack folder..." -Level INFO
     $localPack = Get-LocalClientPackFolderForPush
+    Write-HeimdallLog ("Push: localPack=" + $(if ($localPack) { $localPack } else { "(none)" })) -Level INFO
     if (-not $localPack) {
         if (-not $script:IsPackedLayout -and $script:RepoRoot) {
             $r = [System.Windows.Forms.MessageBox]::Show(
@@ -1710,67 +2392,105 @@ function Push-ClientPackToMachine {
         }
     }
 
+    Write-HeimdallLog "Push: building target picker dialog..." -Level INFO
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "Push client pack to PC(s)"
-    $form.StartPosition = "CenterParent"
-    $form.FormBorderStyle = "FixedDialog"
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
     $form.MaximizeBox = $false
     $form.MinimizeBox = $false
-    $form.Width = 620
-    $form.Height = 620
-    $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $form.Width = 640
+    $form.Height = 660
+    $form.Font = New-Object System.Drawing.Font("Segoe UI", [single]9)
 
     $lblAdhoc = New-Object System.Windows.Forms.Label
     $lblAdhoc.Text = "Ad-hoc hosts (paste a list — comma, semicolon, or newline separated):"
-    $lblAdhoc.Left = 16; $lblAdhoc.Top = 12; $lblAdhoc.Width = 580; $lblAdhoc.Height = 18
+    $lblAdhoc.Left = 16; $lblAdhoc.Top = 12; $lblAdhoc.Width = 600; $lblAdhoc.Height = 18
     $form.Controls.Add($lblAdhoc)
 
     $adhocBox = New-Object System.Windows.Forms.TextBox
-    $adhocBox.Left = 16; $adhocBox.Top = 32; $adhocBox.Width = 580; $adhocBox.Height = 54
+    $adhocBox.Left = 16; $adhocBox.Top = 32; $adhocBox.Width = 600; $adhocBox.Height = 54
     $adhocBox.Multiline = $true
-    $adhocBox.ScrollBars = "Vertical"
+    $adhocBox.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
     $adhocBox.AcceptsReturn = $true
     $form.Controls.Add($adhocBox)
 
     $lblGroups = New-Object System.Windows.Forms.Label
     $lblGroups.Text = "Groups (check = push to ALL members of that group):"
-    $lblGroups.Left = 16; $lblGroups.Top = 94; $lblGroups.Width = 420; $lblGroups.Height = 18
+    $lblGroups.Left = 16; $lblGroups.Top = 94; $lblGroups.Width = 280; $lblGroups.Height = 18
     $form.Controls.Add($lblGroups)
+
+    $groupsSelectAllBtn = New-Object System.Windows.Forms.Button
+    $groupsSelectAllBtn.Text = "Select all"
+    $groupsSelectAllBtn.Left = 300; $groupsSelectAllBtn.Top = 90; $groupsSelectAllBtn.Width = 88; $groupsSelectAllBtn.Height = 24
+    $form.Controls.Add($groupsSelectAllBtn)
+
+    $groupsDeselectAllBtn = New-Object System.Windows.Forms.Button
+    $groupsDeselectAllBtn.Text = "Deselect all"
+    $groupsDeselectAllBtn.Left = 392; $groupsDeselectAllBtn.Top = 90; $groupsDeselectAllBtn.Width = 88; $groupsDeselectAllBtn.Height = 24
+    $form.Controls.Add($groupsDeselectAllBtn)
 
     $manageBtn = New-Object System.Windows.Forms.Button
     $manageBtn.Text = "Manage groups..."
-    $manageBtn.Left = 460; $manageBtn.Top = 90; $manageBtn.Width = 136; $manageBtn.Height = 24
+    $manageBtn.Left = 484; $manageBtn.Top = 90; $manageBtn.Width = 132; $manageBtn.Height = 24
     $form.Controls.Add($manageBtn)
 
     $groupsList = New-Object System.Windows.Forms.CheckedListBox
-    $groupsList.Left = 16; $groupsList.Top = 116; $groupsList.Width = 580; $groupsList.Height = 90
+    $groupsList.Left = 16; $groupsList.Top = 116; $groupsList.Width = 600; $groupsList.Height = 90
     $groupsList.CheckOnClick = $true
     $form.Controls.Add($groupsList)
 
     $lblHosts = New-Object System.Windows.Forms.Label
-    $lblHosts.Text = "Remembered hosts (check individual targets — even within a checked group above):"
-    $lblHosts.Left = 16; $lblHosts.Top = 214; $lblHosts.Width = 500; $lblHosts.Height = 18
+    $lblHosts.Text = "Remembered hosts (by group, IP ascending within each group):"
+    $lblHosts.Left = 16; $lblHosts.Top = 214; $lblHosts.Width = 280; $lblHosts.Height = 18
     $form.Controls.Add($lblHosts)
 
+    $hostsSelectAllBtn = New-Object System.Windows.Forms.Button
+    $hostsSelectAllBtn.Text = "Select all"
+    $hostsSelectAllBtn.Left = 300; $hostsSelectAllBtn.Top = 210; $hostsSelectAllBtn.Width = 88; $hostsSelectAllBtn.Height = 24
+    $form.Controls.Add($hostsSelectAllBtn)
+
+    $hostsDeselectAllBtn = New-Object System.Windows.Forms.Button
+    $hostsDeselectAllBtn.Text = "Deselect all"
+    $hostsDeselectAllBtn.Left = 392; $hostsDeselectAllBtn.Top = 210; $hostsDeselectAllBtn.Width = 88; $hostsDeselectAllBtn.Height = 24
+    $form.Controls.Add($hostsDeselectAllBtn)
+
     $hostsList = New-Object System.Windows.Forms.CheckedListBox
-    $hostsList.Left = 16; $hostsList.Top = 236; $hostsList.Width = 580; $hostsList.Height = 190
+    $hostsList.Left = 16; $hostsList.Top = 236; $hostsList.Width = 600; $hostsList.Height = 190
     $hostsList.CheckOnClick = $true
     $form.Controls.Add($hostsList)
 
+    # Parallel to hostsList items: Kind = header|host, Host = real hostname when Kind=host
+    $script:PushDialogHostRows = @()
+
     $forgetBtn = New-Object System.Windows.Forms.Button
     $forgetBtn.Text = "Forget checked host(s)"
-    $forgetBtn.Left = 16; $forgetBtn.Top = 432; $forgetBtn.Width = 170; $forgetBtn.Height = 26
+    $forgetBtn.Left = 16; $forgetBtn.Top = 434; $forgetBtn.Width = 170; $forgetBtn.Height = 26
     $form.Controls.Add($forgetBtn)
 
     $hint = New-Object System.Windows.Forms.Label
-    $hint.Left = 16; $hint.Top = 464; $hint.Width = 580; $hint.Height = 48
+    $hint.Left = 16; $hint.Top = 466; $hint.Width = 600; $hint.Height = 48
     if ($localPack) {
-        $hint.Text = "Copies the pack to \\HOST\C$\Temp\Heimdall-Client on every selected target, then opens the drop folder(s) (capped at 5 Explorer windows). On each remote PC run Install.lnk."
+        $pushVer = Get-LocalPackProductVersionString
+        $pushLeaf = Get-ClientPackTempFolderName -ProductVersion $pushVer
+        $hint.Text = "Copies the pack to \\HOST\C$\Temp\$pushLeaf on every selected target, then opens the drop folder(s) (capped at 5 Explorer windows). On each remote PC run Install.lnk."
     }
     else {
-        $hint.Text = "No local pack found yet — will open \\HOST\C$\Temp on each target so you can paste Heimdall-Client manually."
+        $hint.Text = "No local pack found yet — will open \\HOST\C$\Temp on each target so you can paste Heimdall-Client-v{version} manually."
     }
     $form.Controls.Add($hint)
+
+    function Set-CheckedListBoxAll {
+        param(
+            [Parameter(Mandatory)][System.Windows.Forms.CheckedListBox]$List,
+            [Parameter(Mandatory)][bool]$Checked,
+            [scriptblock]$IncludeIndex = $null
+        )
+        for ($i = 0; $i -lt $List.Items.Count; $i++) {
+            if ($IncludeIndex -and -not (& $IncludeIndex $i)) { continue }
+            $List.SetItemChecked($i, $Checked)
+        }
+    }
 
     function Update-PushDialogLists {
         $groupsList.Items.Clear()
@@ -1778,14 +2498,82 @@ function Push-ClientPackToMachine {
             $count = @($g.hosts).Count
             [void]$groupsList.Items.Add("$($g.name)  ($count host$(if ($count -ne 1) { 's' }))")
         }
+
         $hostsList.Items.Clear()
-        foreach ($h in (Get-PushHosts)) {
-            $groupNames = @(Get-PushGroupsForHost -TargetHost $h.host)
-            $label = if ($groupNames.Count -gt 0) { "$($h.host)  [$($groupNames -join ', ')]" } else { [string]$h.host }
-            [void]$hostsList.Items.Add($label)
+        # Use ArrayList (not List[object]): @($genericList) throws "Argument types do not match" on Windows PowerShell 5.1.
+        $rows = New-Object System.Collections.ArrayList
+        $allHosts = @(Get-PushHosts)
+        $hostByName = @{}
+        foreach ($h in $allHosts) {
+            if ($h.host) { $hostByName[[string]$h.host] = $h }
         }
+        $placed = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+        foreach ($g in (Get-PushGroups)) {
+            $members = [string[]]@($g.hosts | ForEach-Object { [string]$_ } | Where-Object { $_ -and $hostByName.ContainsKey($_) })
+            if ($members.Count -eq 0) { continue }
+            $sortedMembers = @(Sort-PushHostNamesByIp -HostNames $members)
+            [void]$rows.Add([pscustomobject]@{ Kind = "header"; Host = $null; Label = ("-- {0} ({1}) --" -f $g.name, $sortedMembers.Count) })
+            foreach ($hnRaw in $sortedMembers) {
+                $hn = [string]$hnRaw
+                if (-not $placed.Add($hn)) { continue }
+                $otherGroups = @(Get-PushGroupsForHost -TargetHost $hn | Where-Object { $_ -ne $g.name })
+                $ipInfo = Get-PushHostIpSortInfo -HostName $hn
+                $label = $hn
+                if ($ipInfo.IpText -and ($ipInfo.IpText -ne $hn)) {
+                    $label = "$hn  ($($ipInfo.IpText))"
+                }
+                if ($otherGroups.Count -gt 0) {
+                    $label = "$label  [also: $($otherGroups -join ', ')]"
+                }
+                [void]$rows.Add([pscustomobject]@{ Kind = "host"; Host = $hn; Label = $label })
+            }
+        }
+
+        $ungrouped = [string[]]@($allHosts | ForEach-Object { [string]$_.host } | Where-Object {
+                $_ -and -not $placed.Contains($_)
+            })
+        if ($ungrouped.Count -gt 0) {
+            $sortedUngrouped = @(Sort-PushHostNamesByIp -HostNames $ungrouped)
+            [void]$rows.Add([pscustomobject]@{ Kind = "header"; Host = $null; Label = ("-- Ungrouped ({0}) --" -f $sortedUngrouped.Count) })
+            foreach ($hnRaw in $sortedUngrouped) {
+                $hn = [string]$hnRaw
+                if (-not $placed.Add($hn)) { continue }
+                $ipInfo = Get-PushHostIpSortInfo -HostName $hn
+                $label = $hn
+                if ($ipInfo.IpText -and ($ipInfo.IpText -ne $hn)) {
+                    $label = "$hn  ($($ipInfo.IpText))"
+                }
+                [void]$rows.Add([pscustomobject]@{ Kind = "host"; Host = $hn; Label = $label })
+            }
+        }
+
+        $script:PushDialogHostRows = @($rows.ToArray())
+        foreach ($row in $script:PushDialogHostRows) {
+            [void]$hostsList.Items.Add([string]$row.Label)
+        }
+        Write-HeimdallLog ("Push: dialog lists refreshed (groups={0}, host-rows={1})" -f $groupsList.Items.Count, $hostsList.Items.Count) -Level INFO
     }
     Update-PushDialogLists
+    Write-HeimdallLog "Push: showing target picker..." -Level INFO
+
+    $hostsList.Add_ItemCheck({
+        param($sender, $e)
+        if ($e.Index -lt 0 -or $e.Index -ge $script:PushDialogHostRows.Count) { return }
+        if ($script:PushDialogHostRows[$e.Index].Kind -eq "header") {
+            $e.NewValue = [System.Windows.Forms.CheckState]::Unchecked
+        }
+    })
+
+    $groupsSelectAllBtn.Add_Click({ Set-CheckedListBoxAll -List $groupsList -Checked $true })
+    $groupsDeselectAllBtn.Add_Click({ Set-CheckedListBoxAll -List $groupsList -Checked $false })
+    $hostsSelectAllBtn.Add_Click({
+        Set-CheckedListBoxAll -List $hostsList -Checked $true -IncludeIndex {
+            param($i)
+            $i -lt $script:PushDialogHostRows.Count -and $script:PushDialogHostRows[$i].Kind -eq "host"
+        }
+    })
+    $hostsDeselectAllBtn.Add_Click({ Set-CheckedListBoxAll -List $hostsList -Checked $false })
 
     $manageBtn.Add_Click({
         Show-ManagePushGroupsDialog
@@ -1793,13 +2581,18 @@ function Push-ClientPackToMachine {
     })
 
     $forgetBtn.Add_Click({
-        $allHostsNow = @(Get-PushHosts)
         $toForget = @()
         foreach ($i in $hostsList.CheckedIndices) {
-            if ($i -lt $allHostsNow.Count) { $toForget += $allHostsNow[$i].host }
+            if ($i -lt $script:PushDialogHostRows.Count -and $script:PushDialogHostRows[$i].Kind -eq "host") {
+                $toForget += $script:PushDialogHostRows[$i].Host
+            }
         }
         if ($toForget.Count -eq 0) {
-            [System.Windows.Forms.MessageBox]::Show("Check one or more remembered hosts first.", "Nothing selected", "OK", "Information") | Out-Null
+            [System.Windows.Forms.MessageBox]::Show(
+                "Check one or more remembered hosts first.",
+                "Nothing selected",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
             return
         }
         $confirm = [System.Windows.Forms.MessageBox]::Show(
@@ -1813,14 +2606,14 @@ function Push-ClientPackToMachine {
 
     $pushBtn = New-Object System.Windows.Forms.Button
     $pushBtn.Text = if ($localPack) { "Push" } else { "Open C$" }
-    $pushBtn.Left = 410; $pushBtn.Top = 522; $pushBtn.Width = 90; $pushBtn.Height = 30
+    $pushBtn.Left = 426; $pushBtn.Top = 530; $pushBtn.Width = 90; $pushBtn.Height = 30
     $pushBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $form.AcceptButton = $pushBtn
     $form.Controls.Add($pushBtn)
 
     $cancelBtn = New-Object System.Windows.Forms.Button
     $cancelBtn.Text = "Cancel"
-    $cancelBtn.Left = 506; $cancelBtn.Top = 522; $cancelBtn.Width = 90; $cancelBtn.Height = 30
+    $cancelBtn.Left = 526; $cancelBtn.Top = 530; $cancelBtn.Width = 90; $cancelBtn.Height = 30
     $cancelBtn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $form.CancelButton = $cancelBtn
     $form.Controls.Add($cancelBtn)
@@ -1833,7 +2626,7 @@ function Push-ClientPackToMachine {
 
     # Resolve final target list: ad-hoc text + checked group members + checked individual hosts, deduped.
     $targets = New-Object System.Collections.Generic.List[string]
-    $seenTargets = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::OrdinalIgnoreCase)
+    $seenTargets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     function Add-PushTargetToList([string]$CandidateHost) {
         $norm = $CandidateHost.Trim().TrimEnd('\')
         if ([string]::IsNullOrWhiteSpace($norm)) { return }
@@ -1849,9 +2642,10 @@ function Push-ClientPackToMachine {
         }
     }
 
-    $allHostsNow = @(Get-PushHosts)
     foreach ($i in $hostsList.CheckedIndices) {
-        if ($i -lt $allHostsNow.Count) { Add-PushTargetToList $allHostsNow[$i].host }
+        if ($i -lt $script:PushDialogHostRows.Count -and $script:PushDialogHostRows[$i].Kind -eq "host") {
+            Add-PushTargetToList $script:PushDialogHostRows[$i].Host
+        }
     }
 
     if ($targets.Count -eq 0) {
@@ -1968,32 +2762,76 @@ function Resolve-RemoteApiDataRootUncPath {
     return (Split-Path -Parent $dbUnc)
 }
 
-function Backup-ApiDatabase {
-    Write-HeimdallLog "Backup API database" -Level STEP
+function Resolve-RemoteApiInstallUncPath {
+    param([Parameter(Mandatory)][string]$HostOrIp)
+    $hostNorm = $HostOrIp.Trim().TrimEnd('\')
+    if ([string]::IsNullOrWhiteSpace($hostNorm)) { return $null }
+    return "\\$hostNorm\C$\Program Files\Heimdall\Api"
+}
 
+function Get-HeimdallDefaultBackupRoot {
+    return Join-Path $env:LOCALAPPDATA "Heimdall\backups"
+}
+
+function Get-HeimdallDefaultConfigBackupRoot {
+    return Join-Path (Get-HeimdallDefaultBackupRoot) "config"
+}
+
+function Add-LaunchControlToolTip {
+    param(
+        [System.Windows.Forms.Control]$Control,
+        [string]$Text
+    )
+    if (-not $Control -or [string]::IsNullOrWhiteSpace($Text)) { return }
+    if (-not $script:LaunchControlToolTip) {
+        $script:LaunchControlToolTip = New-Object System.Windows.Forms.ToolTip
+        $script:LaunchControlToolTip.AutoPopDelay = 16000
+        $script:LaunchControlToolTip.InitialDelay = 400
+        $script:LaunchControlToolTip.ReshowDelay = 200
+        $script:LaunchControlToolTip.ShowAlways = $true
+    }
+    [void]$script:LaunchControlToolTip.SetToolTip($Control, $Text)
+}
+
+function Show-ApiRemoteBackupPrompt {
+    param(
+        [Parameter(Mandatory)][string]$Title,
+        [Parameter(Mandatory)][string]$RunOn,
+        [Parameter(Mandatory)][string]$CopyFromDescription,
+        [Parameter(Mandatory)][string]$DefaultDestRoot,
+        [string]$HostFieldLabel = "ENTER HOST (OLD API machine name or IP; admin C$ share):",
+        [string]$DestFieldLabel = "SAVE TO (folder on this PC):",
+        [string]$AcceptLabel = "Backup"
+    )
     $defaultHost = Get-DefaultRemoteApiHost
     $form = New-Object System.Windows.Forms.Form
-    $form.Text = "Backup API database"
+    $form.Text = $Title
     $form.StartPosition = "CenterParent"
     $form.FormBorderStyle = "FixedDialog"
     $form.MaximizeBox = $false
     $form.MinimizeBox = $false
-    $form.Width = 560
-    $form.Height = 240
+    $form.Width = 580
+    $form.Height = 320
     $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
 
-    $lbl = New-Object System.Windows.Forms.Label
-    $lbl.Text = "API host (machine name or IP; admin share C$ required):"
-    $lbl.Left = 16
-    $lbl.Top = 16
-    $lbl.Width = 520
-    $lbl.Height = 20
-    $form.Controls.Add($lbl)
+    $runLbl = New-Object System.Windows.Forms.Label
+    $runLbl.Text = "RUN ON: $RunOn"
+    $runLbl.Left = 16; $runLbl.Top = 12; $runLbl.Width = 540; $runLbl.Height = 18
+    $runLbl.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $form.Controls.Add($runLbl)
+
+    $copyLbl = New-Object System.Windows.Forms.Label
+    $copyLbl.Text = $CopyFromDescription
+    $copyLbl.Left = 16; $copyLbl.Top = 34; $copyLbl.Width = 540; $copyLbl.Height = 34
+    $form.Controls.Add($copyLbl)
+
+    $hostLbl = New-Object System.Windows.Forms.Label
+    $hostLbl.Text = $HostFieldLabel
+    $hostLbl.Left = 16; $hostLbl.Top = 74; $hostLbl.Width = 540; $hostLbl.Height = 18
+    $form.Controls.Add($hostLbl)
 
     $combo = New-Object System.Windows.Forms.ComboBox
-    $combo.Left = 16
-    $combo.Top = 42
-    $combo.Width = 520
+    $combo.Left = 16; $combo.Top = 96; $combo.Width = 540
     $combo.DropDownStyle = "DropDown"
     $combo.AutoCompleteMode = "SuggestAppend"
     $combo.AutoCompleteSource = "ListItems"
@@ -2009,58 +2847,499 @@ function Backup-ApiDatabase {
     }
     $form.Controls.Add($combo)
 
-    $hint = New-Object System.Windows.Forms.Label
-    $hint.Text = "Copies \\HOST\C$\ProgramData\Heimdall\heimdall.db to %LOCALAPPDATA%\Heimdall\backups\ and tries \\HOST\...\backups\ on the API PC."
-    $hint.Left = 16
-    $hint.Top = 72
-    $hint.Width = 520
-    $hint.Height = 32
-    $form.Controls.Add($hint)
+    $destLbl = New-Object System.Windows.Forms.Label
+    $destLbl.Text = $DestFieldLabel
+    $destLbl.Left = 16; $destLbl.Top = 128; $destLbl.Width = 540; $destLbl.Height = 18
+    $form.Controls.Add($destLbl)
+
+    $destBox = New-Object System.Windows.Forms.TextBox
+    $destBox.Left = 16; $destBox.Top = 150; $destBox.Width = 440; $destBox.Height = 24
+    $destBox.Text = $DefaultDestRoot
+    $form.Controls.Add($destBox)
+
+    $browseBtn = New-Object System.Windows.Forms.Button
+    $browseBtn.Text = "Browse..."
+    $browseBtn.Left = 466; $browseBtn.Top = 148; $browseBtn.Width = 90; $browseBtn.Height = 28
+    $browseBtn.Add_Click({
+        $fb = New-Object System.Windows.Forms.FolderBrowserDialog
+        $fb.Description = "Choose backup destination folder"
+        $fb.ShowNewFolderButton = $true
+        $initial = $destBox.Text.Trim()
+        if ($initial -and (Test-Path -LiteralPath $initial)) {
+            $fb.SelectedPath = $initial
+        }
+        if ($fb.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $destBox.Text = $fb.SelectedPath
+        }
+    })
+    $form.Controls.Add($browseBtn)
+
+    $noteLbl = New-Object System.Windows.Forms.Label
+    $noteLbl.Text = "Also tries a secondary copy under \\HOST\C$\ProgramData\Heimdall\backups\ on the API PC (if writable)."
+    $noteLbl.Left = 16; $noteLbl.Top = 182; $noteLbl.Width = 540; $noteLbl.Height = 32
+    $noteLbl.ForeColor = [System.Drawing.Color]::DimGray
+    $form.Controls.Add($noteLbl)
 
     $okBtn = New-Object System.Windows.Forms.Button
-    $okBtn.Text = "Backup"
-    $okBtn.Left = 250
-    $okBtn.Top = 118
-    $okBtn.Width = 90
+    $okBtn.Text = $AcceptLabel
+    $okBtn.Left = 366; $okBtn.Top = 228; $okBtn.Width = 90; $okBtn.Height = 28
     $okBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
     $form.AcceptButton = $okBtn
     $form.Controls.Add($okBtn)
 
     $cancelBtn = New-Object System.Windows.Forms.Button
     $cancelBtn.Text = "Cancel"
-    $cancelBtn.Left = 350
-    $cancelBtn.Top = 118
-    $cancelBtn.Width = 90
+    $cancelBtn.Left = 466; $cancelBtn.Top = 228; $cancelBtn.Width = 90; $cancelBtn.Height = 28
     $cancelBtn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
     $form.CancelButton = $cancelBtn
     $form.Controls.Add($cancelBtn)
 
-    $result = $form.ShowDialog()
-    if ($result -ne [System.Windows.Forms.DialogResult]::OK) {
-        Write-HeimdallLog "API database backup cancelled." -Level WARN
-        return
+    if ($form.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) {
+        return $null
     }
 
     $hostInput = $combo.Text.Trim()
     if ([string]::IsNullOrWhiteSpace($hostInput)) {
+        [System.Windows.Forms.MessageBox]::Show("Enter the API machine name or IP.", "Missing input", "OK", "Warning") | Out-Null
+        return $null
+    }
+
+    $destRoot = $destBox.Text.Trim().TrimEnd('\')
+    if ([string]::IsNullOrWhiteSpace($destRoot)) {
+        [System.Windows.Forms.MessageBox]::Show("Enter or browse to a backup destination folder.", "Missing input", "OK", "Warning") | Out-Null
+        return $null
+    }
+
+    try {
+        New-Item -ItemType Directory -Path $destRoot -Force | Out-Null
+    }
+    catch {
         [System.Windows.Forms.MessageBox]::Show(
-            "Enter the API machine name or IP address.",
-            "Missing input",
-            "OK",
-            "Warning") | Out-Null
+            "Cannot create or use destination folder:`r`n$destRoot`r`n`r`n$($_.Exception.Message)",
+            "Invalid destination", "OK", "Error") | Out-Null
+        return $null
+    }
+
+    return @{
+        Host     = $hostInput
+        DestRoot = $destRoot
+    }
+}
+
+function Show-RemoteApiHostPrompt {
+    param(
+        [string]$Title = "API host",
+        [string]$Hint = "Machine name or IP (admin share C$ required).",
+        [string]$RunOn = "",
+        [string]$HostFieldLabel = "ENTER HOST:",
+        [string]$AcceptLabel = "OK"
+    )
+    $defaultHost = Get-DefaultRemoteApiHost
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = $Title
+    $form.StartPosition = "CenterParent"
+    $form.FormBorderStyle = "FixedDialog"
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.Width = 560
+    $form.Height = $(if ($RunOn) { 250 } else { 220 })
+    $form.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+
+    $top = 16
+    if ($RunOn) {
+        $runLbl = New-Object System.Windows.Forms.Label
+        $runLbl.Text = "RUN ON: $RunOn"
+        $runLbl.Left = 16; $runLbl.Top = $top; $runLbl.Width = 520; $runLbl.Height = 18
+        $runLbl.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+        $form.Controls.Add($runLbl)
+        $top += 24
+    }
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = $Hint
+    $lbl.Left = 16; $lbl.Top = $top; $lbl.Width = 520; $lbl.Height = 36
+    $form.Controls.Add($lbl)
+    $top += 40
+
+    $hostLbl = New-Object System.Windows.Forms.Label
+    $hostLbl.Text = $HostFieldLabel
+    $hostLbl.Left = 16; $hostLbl.Top = $top; $hostLbl.Width = 520; $hostLbl.Height = 18
+    $form.Controls.Add($hostLbl)
+    $top += 22
+
+    $combo = New-Object System.Windows.Forms.ComboBox
+    $combo.Left = 16; $combo.Top = $top; $combo.Width = 520
+    $combo.DropDownStyle = "DropDown"
+    $combo.AutoCompleteMode = "SuggestAppend"
+    $combo.AutoCompleteSource = "ListItems"
+    foreach ($t in (Get-RemoteLogTargets)) {
+        [void]$combo.Items.Add($t.host)
+    }
+    if ($combo.Items.Count -gt 0) {
+        $idx = [array]::IndexOf($combo.Items, $defaultHost)
+        if ($idx -ge 0) { $combo.SelectedIndex = $idx } else { $combo.Text = $defaultHost }
+    }
+    else {
+        $combo.Text = $defaultHost
+    }
+    $form.Controls.Add($combo)
+
+    $okBtn = New-Object System.Windows.Forms.Button
+    $okBtn.Text = $AcceptLabel
+    $okBtn.Left = 250; $okBtn.Top = ($top + 36); $okBtn.Width = 90; $okBtn.Height = 28
+    $okBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $form.AcceptButton = $okBtn
+    $form.Controls.Add($okBtn)
+
+    $cancelBtn = New-Object System.Windows.Forms.Button
+    $cancelBtn.Text = "Cancel"
+    $cancelBtn.Left = 350; $cancelBtn.Top = ($top + 36); $cancelBtn.Width = 90; $cancelBtn.Height = 28
+    $cancelBtn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.CancelButton = $cancelBtn
+    $form.Controls.Add($cancelBtn)
+
+    if ($form.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) {
+        return $null
+    }
+    $hostInput = $combo.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($hostInput)) {
+        [System.Windows.Forms.MessageBox]::Show("Enter the API machine name or IP.", "Missing input", "OK", "Warning") | Out-Null
+        return $null
+    }
+    return $hostInput
+}
+
+function Backup-ApiConfig {
+    Write-HeimdallLog "Backup API config (appsettings)" -Level STEP
+    Set-UiSteps @(
+        '[ ] 1. Choose OLD API host + backup folder',
+        '[ ] 2. Copy appsettings*.json from Program Files\Heimdall\Api',
+        '[ ] 3. Save to chosen folder on this PC'
+    )
+    Set-UiStatus "Backup API config..."
+
+    $prompt = Show-ApiRemoteBackupPrompt `
+        -Title "Backup API config" `
+        -RunOn "Your PC (Launch Control — not the API server)" `
+        -CopyFromDescription "COPY FROM: \\HOST\C$\Program Files\Heimdall\Api\ (appsettings*.json, web.config)." `
+        -DefaultDestRoot (Get-HeimdallDefaultConfigBackupRoot) `
+        -AcceptLabel "Backup"
+    if (-not $prompt) {
+        Write-HeimdallLog "API config backup cancelled." -Level WARN
+        return
+    }
+    $hostInput = $prompt.Host
+    $destParent = $prompt.DestRoot
+
+    $apiUnc = Resolve-RemoteApiInstallUncPath -HostOrIp $hostInput
+    $dataRootUnc = Resolve-RemoteApiDataRootUncPath -HostOrIp $hostInput
+    $hostSafe = ($hostInput -replace '[\\/:*?"<>|]', '-')
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $localRoot = Join-Path $destParent "$hostSafe-$stamp"
+    New-Item -ItemType Directory -Path $localRoot -Force | Out-Null
+
+    Write-HeimdallLog "API config backup: host=$hostInput from=$apiUnc to=$localRoot" -Level INFO
+    if (-not (Test-Path -LiteralPath $apiUnc)) {
+        Write-HeimdallLog "API install folder unreachable: $apiUnc" -Level ERROR
+        [System.Windows.Forms.MessageBox]::Show(
+            "Cannot reach:`r`n$apiUnc`r`n`r`nCheck machine name, admin rights, and SMB.",
+            "Backup failed", "OK", "Error") | Out-Null
+        Update-UiStep 0 "[X] 1. Host unreachable"
+        return
+    }
+    Update-UiStep 0 "[OK] 1. Host $hostInput"
+
+    $copied = @()
+    foreach ($name in @("appsettings.json", "appsettings.Development.json", "appsettings.Production.json", "web.config")) {
+        $src = Join-Path $apiUnc $name
+        if (Test-Path -LiteralPath $src) {
+            Copy-Item -LiteralPath $src -Destination (Join-Path $localRoot $name) -Force
+            $copied += $name
+            Write-HeimdallLog "Copied $name" -Level OK
+        }
+    }
+    if ($copied.Count -eq 0) {
+        Write-HeimdallLog "No appsettings*.json found under $apiUnc" -Level ERROR
+        [System.Windows.Forms.MessageBox]::Show("No appsettings*.json found under:`r`n$apiUnc", "Backup failed", "OK", "Error") | Out-Null
+        Update-UiStep 1 "[X] 2. No config files"
+        return
+    }
+    Update-UiStep 1 "[OK] 2. Copied $($copied -join ', ')"
+
+    $remoteNote = ""
+    try {
+        $remoteBackupDir = Join-Path $dataRootUnc "backups\config\$hostSafe-$stamp"
+        New-Item -ItemType Directory -Path $remoteBackupDir -Force | Out-Null
+        foreach ($name in $copied) {
+            Copy-Item -LiteralPath (Join-Path $localRoot $name) -Destination (Join-Path $remoteBackupDir $name) -Force
+        }
+        $remoteNote = "`r`n`r`nAlso on API PC:`r`n$remoteBackupDir"
+        Write-HeimdallLog "Remote config backup: $remoteBackupDir" -Level OK
+    }
+    catch {
+        $remoteNote = "`r`n`r`nRemote copy skipped: $($_.Exception.Message)"
+        Write-HeimdallLog $remoteNote.Trim() -Level WARN
+    }
+
+    Add-RemoteLogTarget -TargetHost $hostInput -UncPath "$dataRootUnc\logs"
+    Update-UiStep 2 "[OK] 3. Saved $localRoot"
+    Set-UiStatus "API config backed up: $hostInput"
+    [System.Windows.Forms.MessageBox]::Show(
+        ("SAVE TO (this PC):`r`n{0}`r`n`r`nFiles: {1}{2}" -f $localRoot, ($copied -join ', '), $remoteNote),
+        "Config backup complete", "OK", "Information") | Out-Null
+}
+
+function Start-MigrationInstallApiGuide {
+    Write-HeimdallLog "Server migration step 3: Install API on NEW host" -Level STEP
+    $r = [System.Windows.Forms.MessageBox]::Show(
+        ("RUN ON: the NEW API machine (RDP there and open Launch Control on that PC).`r`n`r`n" +
+         "This runs Install API on THIS PC — writes Program Files\Heimdall\Api and registers HeimdallApi.`r`n`r`n" +
+         "Do NOT run this on the OLD API host.`r`n`r`n" +
+         "After install: leave the new service running, then use step 4 (on your PC) to copy DB + secrets.`r`n`r`n" +
+         "Start Install API now?"),
+        "3 · Install API on NEW host",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Information)
+    if ($r -ne [System.Windows.Forms.DialogResult]::Yes) {
+        Write-HeimdallLog "Migration install cancelled." -Level WARN
+        return
+    }
+    Start-GuidedApiInstall
+}
+
+function Start-MigrationRestoreData {
+    Write-HeimdallLog "Server migration step 4: Copy DB + secrets onto NEW host" -Level STEP
+    Set-UiSteps @(
+        '[ ] 1. Choose NEW API host',
+        '[ ] 2. Choose source (local backup .db or OLD host)',
+        '[ ] 3. Stop HeimdallApi on NEW host',
+        '[ ] 4. Copy heimdall.db + secrets',
+        '[ ] 5. Start HeimdallApi on NEW host'
+    )
+    Set-UiStatus "Migration restore..."
+
+    $newHost = Show-RemoteApiHostPrompt -Title "4 · NEW API host" `
+        -RunOn "Your PC (Launch Control)" `
+        -Hint "COPY TO: \\HOST\C$\ProgramData\Heimdall\ on the NEW API machine (standard ProgramData layout)." `
+        -HostFieldLabel "ENTER HOST (NEW API machine name or IP):" `
+        -AcceptLabel "Next"
+    if (-not $newHost) { return }
+    Update-UiStep 0 "[OK] 1. NEW host $newHost"
+
+    $srcChoice = [System.Windows.Forms.MessageBox]::Show(
+        ("RUN ON: your PC.`r`n`r`nWhere is the database to copy FROM?`r`n`r`nYes = pick a local backup .db (from step 1 SAVE TO folder)`r`nNo = copy live DB from OLD host ProgramData over SMB`r`nCancel = abort"),
+        "4 · Database source",
+        [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
+        [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($srcChoice -eq [System.Windows.Forms.DialogResult]::Cancel) { return }
+
+    $sourceDb = $null
+    $sourceSecrets = $null
+    if ($srcChoice -eq [System.Windows.Forms.DialogResult]::Yes) {
+        $ofd = New-Object System.Windows.Forms.OpenFileDialog
+        $ofd.Title = "Select heimdall backup database"
+        $ofd.Filter = "SQLite DB (*.db)|*.db|All files (*.*)|*.*"
+        $ofd.InitialDirectory = (Get-HeimdallDefaultBackupRoot)
+        if ($ofd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+        $sourceDb = $ofd.FileName
+    }
+    else {
+        $oldHost = Show-RemoteApiHostPrompt -Title "4 · OLD API host" `
+            -RunOn "Your PC (Launch Control)" `
+            -Hint "COPY FROM: \\HOST\C$\ProgramData\Heimdall\heimdall.db (+ secrets folder)." `
+            -HostFieldLabel "ENTER HOST (OLD API machine name or IP):" `
+            -AcceptLabel "Use old host"
+        if (-not $oldHost) { return }
+        $sourceDb = Resolve-RemoteApiDatabaseUncPath -HostOrIp $oldHost
+        $sourceSecrets = Join-Path (Resolve-RemoteApiDataRootUncPath -HostOrIp $oldHost) "secrets"
+    }
+
+    if (-not (Test-Path -LiteralPath $sourceDb)) {
+        [System.Windows.Forms.MessageBox]::Show("Source DB not found:`r`n$sourceDb", "Restore failed", "OK", "Error") | Out-Null
+        Update-UiStep 1 "[X] 2. Source missing"
+        return
+    }
+    Update-UiStep 1 "[OK] 2. Source $sourceDb"
+
+    $destDb = Resolve-RemoteApiDatabaseUncPath -HostOrIp $newHost
+    $destRoot = Resolve-RemoteApiDataRootUncPath -HostOrIp $newHost
+    $destSecrets = Join-Path $destRoot "secrets"
+
+    Write-HeimdallLog "Stopping HeimdallApi on $newHost before DB copy..." -Level STEP
+    try {
+        & sc.exe "\\$newHost" stop HeimdallApi | Out-Null
+        Start-Sleep -Seconds 3
+        Update-UiStep 2 "[OK] 3. Stopped (or already stopped) HeimdallApi"
+    }
+    catch {
+        Write-HeimdallLog "sc stop warning: $($_.Exception.Message)" -Level WARN
+        Update-UiStep 2 "[!] 3. Stop may have failed — continue carefully"
+    }
+
+    try {
+        New-Item -ItemType Directory -Path $destRoot -Force | Out-Null
+        Copy-Item -LiteralPath $sourceDb -Destination $destDb -Force
+        Write-HeimdallLog "Copied DB → $destDb" -Level OK
+
+        $sandboxSrc = $null
+        if ($sourceDb -match 'heimdall\.db$') {
+            $sandboxCandidate = $sourceDb -replace 'heimdall\.db$', 'heimdall-dev.db'
+            if (Test-Path -LiteralPath $sandboxCandidate) { $sandboxSrc = $sandboxCandidate }
+        }
+        if ($sandboxSrc) {
+            Copy-Item -LiteralPath $sandboxSrc -Destination (Join-Path $destRoot "heimdall-dev.db") -Force
+            Write-HeimdallLog "Copied sandbox DB" -Level OK
+        }
+
+        if ($sourceSecrets -and (Test-Path -LiteralPath $sourceSecrets)) {
+            if (-not (Test-Path -LiteralPath $destSecrets)) {
+                New-Item -ItemType Directory -Path $destSecrets -Force | Out-Null
+            }
+            Copy-Item -LiteralPath (Join-Path $sourceSecrets "*") -Destination $destSecrets -Recurse -Force -ErrorAction SilentlyContinue
+            Write-HeimdallLog "Copied secrets → $destSecrets" -Level OK
+        }
+        elseif ($srcChoice -eq [System.Windows.Forms.DialogResult]::Yes) {
+            Write-HeimdallLog "Local .db restore: secrets not copied (re-run Protect-HeimdallEntraSecret on new host if needed)." -Level WARN
+        }
+        Update-UiStep 3 "[OK] 4. DB (+ secrets if available) copied"
+    }
+    catch {
+        Write-HeimdallLog "Restore copy failed: $($_.Exception.Message)" -Level ERROR
+        [System.Windows.Forms.MessageBox]::Show("Copy failed:`r`n$($_.Exception.Message)", "Restore failed", "OK", "Error") | Out-Null
         return
     }
 
+    try {
+        & sc.exe "\\$newHost" start HeimdallApi | Out-Null
+        Update-UiStep 4 "[OK] 5. Started HeimdallApi on $newHost"
+        Write-HeimdallLog "Started HeimdallApi on $newHost" -Level OK
+    }
+    catch {
+        Write-HeimdallLog "sc start warning: $($_.Exception.Message)" -Level WARN
+        Update-UiStep 4 "[!] 5. Start may need manual sc start"
+    }
+
+    Set-UiStatus "Migration restore done: $newHost"
+    [System.Windows.Forms.MessageBox]::Show(
+        ("Copied to {0}:`r`n{1}`r`n`r`nNext: step 5 — Verify new API /api/health." -f $newHost, $destDb),
+        "4 · Restore complete", "OK", "Information") | Out-Null
+}
+
+function Start-MigrationVerifyHealth {
+    Write-HeimdallLog "Server migration step 5: Verify new API health" -Level STEP
+    $fields = [ordered]@{
+        HealthUrl = "http://NEWHOST:5080/api/health"
+    }
+    $u = Show-InputForm -Title "5 · Verify new API health" `
+        -Prompt "RUN ON: your PC (browser/HTTP from Launch Control).`r`nENTER URL: NEW API host health endpoint (must return status ok)." `
+        -Fields $fields -AcceptLabel "Check"
+    if (-not $u) { return }
+    $url = [string]$u.HealthUrl
+    if ([string]::IsNullOrWhiteSpace($url)) { return }
+    Write-HeimdallLog "GET $url" -Level INFO
+    try {
+        $r = Invoke-WebRequest -Uri $url.Trim() -UseBasicParsing -TimeoutSec 15
+        $body = $r.Content
+        Write-HeimdallLog "Health HTTP $($r.StatusCode): $body" -Level OK
+        [System.Windows.Forms.MessageBox]::Show(
+            ("HTTP {0}`r`n`r`n{1}`r`n`r`nNext: step 6 — Retarget agents (Set API URL)." -f $r.StatusCode, $body),
+            "5 · Health OK", "OK", "Information") | Out-Null
+        Set-UiStatus "Health OK: $url"
+    }
+    catch {
+        Write-HeimdallLog "Health failed: $($_.Exception.Message)" -Level ERROR
+        [System.Windows.Forms.MessageBox]::Show(
+            "Health check failed:`r`n$($_.Exception.Message)`r`n`r`n$url",
+            "5 · Health failed", "OK", "Error") | Out-Null
+    }
+}
+
+function Start-MigrationRetargetAgents {
+    Write-HeimdallLog "Server migration step 6: Retarget agents" -Level STEP
+    $fields = [ordered]@{
+        DashboardUrl = "http://NEWHOST:5080/Fleet?tab=clients"
+        NewApiBaseUrl = "http://NEWHOST:5080"
+    }
+    $u = Show-InputForm -Title "6 · Retarget agents" `
+        -Prompt "RUN ON: your PC (opens NEW API dashboard in browser).`r`nOn Client version: select online agents → paste NewApiBaseUrl → Set API URL.`r`nOffline PCs: deposit pack / share zip → Set-ApiUrl.lnk." `
+        -Fields $fields -AcceptLabel "Open Client version"
+    if (-not $u) { return }
+    $dash = [string]$u.DashboardUrl
+    $apiBase = [string]$u.NewApiBaseUrl
+    if (-not [string]::IsNullOrWhiteSpace($apiBase)) {
+        try { Set-Clipboard -Value $apiBase.Trim() } catch { }
+        Write-HeimdallLog "Copied NewApiBaseUrl to clipboard: $apiBase" -Level INFO
+    }
+    if ([string]::IsNullOrWhiteSpace($dash)) { return }
+    Start-Process $dash.Trim()
+    Write-HeimdallLog "Opened $dash" -Level OK
+    Set-UiStatus "Retarget agents via Client version"
+    [System.Windows.Forms.MessageBox]::Show(
+        ("Client version opened.`r`n`r`nNew API URL is on the clipboard (if set):`r`n{0}`r`n`r`nWhen heartbeats show Online on the new host, run step 7 — Stop old HeimdallApi." -f $apiBase),
+        "6 · Retarget agents", "OK", "Information") | Out-Null
+}
+
+function Start-MigrationStopOldApi {
+    Write-HeimdallLog "Server migration step 7: Stop old HeimdallApi" -Level STEP
+    $oldHost = Show-RemoteApiHostPrompt -Title "7 · Stop OLD HeimdallApi" `
+        -RunOn "Your PC (Launch Control)" `
+        -Hint "ACTION ON: OLD API host — stop Windows service HeimdallApi (sc \\HOST stop). Only after agents heartbeating on NEW host." `
+        -HostFieldLabel "ENTER HOST (OLD API machine name or IP):" `
+        -AcceptLabel "Stop service"
+    if (-not $oldHost) { return }
+
+    $confirm = [System.Windows.Forms.MessageBox]::Show(
+        ("Stop HeimdallApi on OLD host '{0}'?`r`n`r`nAgents that still point here will go offline until Set API URL / Set-ApiUrl.lnk." -f $oldHost),
+        "Confirm stop",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Warning)
+    if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) {
+        Write-HeimdallLog "Stop old API cancelled." -Level WARN
+        return
+    }
+
+    try {
+        $out = & sc.exe "\\$oldHost" stop HeimdallApi 2>&1 | Out-String
+        Write-HeimdallLog "sc stop output: $out" -Level INFO
+        Set-UiStatus "Stopped HeimdallApi on $oldHost"
+        [System.Windows.Forms.MessageBox]::Show(
+            ("Stop requested on {0}.`r`n`r`n{1}`r`n`r`nMigration complete once dashboards use the new host only." -f $oldHost, $out.Trim()),
+            "7 · Old API stopped", "OK", "Information") | Out-Null
+    }
+    catch {
+        Write-HeimdallLog "Stop failed: $($_.Exception.Message)" -Level ERROR
+        [System.Windows.Forms.MessageBox]::Show("Stop failed:`r`n$($_.Exception.Message)", "7 · Stop failed", "OK", "Error") | Out-Null
+    }
+}
+
+function Backup-ApiDatabase {
+    Write-HeimdallLog "Backup API database" -Level STEP
+    Set-UiSteps @(
+        '[ ] 1. Choose OLD API host + backup folder',
+        '[ ] 2. Copy heimdall.db from ProgramData\Heimdall',
+        '[ ] 3. Save to chosen folder on this PC'
+    )
+    Set-UiStatus "Backup API database..."
+
+    $prompt = Show-ApiRemoteBackupPrompt `
+        -Title "Backup API database" `
+        -RunOn "Your PC (Launch Control — not the API server)" `
+        -CopyFromDescription "COPY FROM: \\HOST\C$\ProgramData\Heimdall\heimdall.db (live SQLite database on the API PC)." `
+        -DefaultDestRoot (Get-HeimdallDefaultBackupRoot) `
+        -AcceptLabel "Backup"
+    if (-not $prompt) {
+        Write-HeimdallLog "API database backup cancelled." -Level WARN
+        return
+    }
+
+    $hostInput = $prompt.Host
+    $localBackupRoot = $prompt.DestRoot
     $sourceDb = Resolve-RemoteApiDatabaseUncPath -HostOrIp $hostInput
     $dataRootUnc = Resolve-RemoteApiDataRootUncPath -HostOrIp $hostInput
     $hostSafe = ($hostInput -replace '[\\/:*?"<>|]', '-')
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $fileName = "heimdall-$hostSafe-$stamp.db"
 
-    $localBackupRoot = Join-Path $env:LOCALAPPDATA "Heimdall\backups"
-    if (-not (Test-Path $localBackupRoot)) {
-        New-Item -ItemType Directory -Path $localBackupRoot -Force | Out-Null
-    }
     $localDest = Join-Path $localBackupRoot $fileName
     $remoteBackupDir = "$dataRootUnc\backups"
     $remoteDest = "$remoteBackupDir\$fileName"
@@ -2069,17 +3348,20 @@ function Backup-ApiDatabase {
 
     if (-not (Test-Path -LiteralPath $sourceDb)) {
         Write-HeimdallLog "API database unreachable: $sourceDb" -Level ERROR
+        Update-UiStep 0 "[X] 1. Host unreachable"
         [System.Windows.Forms.MessageBox]::Show(
-            "Cannot reach:`r`n$sourceDb`r`n`r`nCheck machine name, admin rights, and SMB (port 445).",
+            "Cannot reach:`r`n$sourceDb`r`n`r`nCheck ENTER HOST name, admin rights, and SMB (port 445).",
             "Backup failed",
             "OK",
             "Error") | Out-Null
         return
     }
+    Update-UiStep 0 "[OK] 1. Host $hostInput → $localBackupRoot"
 
     try {
         Copy-Item -LiteralPath $sourceDb -Destination $localDest -Force
         Write-HeimdallLog "Local backup saved: $localDest" -Level OK
+        Update-UiStep 1 "[OK] 2. Copied heimdall.db"
 
         $remoteOk = $false
         $remoteNote = ""
@@ -2099,9 +3381,10 @@ function Backup-ApiDatabase {
         $logsUnc = "$dataRootUnc\logs"
         Add-RemoteLogTarget -TargetHost $hostInput -UncPath $logsUnc
 
-        $msg = "Backup saved locally:`r`n$localDest"
+        Update-UiStep 2 "[OK] 3. Saved $localDest"
+        $msg = "SAVE TO (this PC):`r`n$localDest"
         if ($remoteOk) {
-            $msg += "`r`n`r`nAlso copied on API PC:`r`n$remoteDest"
+            $msg += "`r`n`r`nAlso on OLD API PC:`r`n$remoteDest"
         }
         elseif ($remoteNote) {
             $msg += "`r`n`r`n$remoteNote"
@@ -2111,6 +3394,7 @@ function Backup-ApiDatabase {
     }
     catch {
         Write-HeimdallLog "API database backup failed: $($_.Exception.Message)" -Level ERROR
+        Update-UiStep 2 "[X] 3. Save failed"
         [System.Windows.Forms.MessageBox]::Show(
             "Backup failed:`r`n$($_.Exception.Message)`r`n`r`nSource:`r`n$sourceDb",
             "Backup failed",
@@ -2276,7 +3560,10 @@ function Get-PayloadPath {
     }
     foreach ($c in $candidates) {
         $exe = Join-Path $c "Heimdall.Agent.exe"
-        if (Test-Path $exe) { return (Resolve-HeimdallFilesystemPath -Path $c) }
+        if (Test-Path $exe) {
+            try { return (Resolve-HeimdallFilesystemPath -Path $c) }
+            catch { return [string]$c }
+        }
     }
     return $null
 }
@@ -2421,32 +3708,142 @@ function Start-RedeployApi {
     }
     Update-UiStep 0 "[OK] 1. Script: $ps1"
 
-    Write-HeimdallLog "Launching elevated republish (excludes appsettings.json)..." -Level STEP
-    Update-UiStep 1 "[...] 2. Elevated republish"
-    $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$ps1`""
-    $p = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $arg -PassThru
-    $exit = Wait-ProcessWithUiPump -Process $p -StatusText "Redeploying API (accept UAC; preserves config)..."
-    if ($exit -ne 0) {
-        Update-UiStep 1 "[X] 2. Republish failed (exit $exit)"
-        $republishLogHint = Join-Path $env:ProgramData "Heimdall\logs\republish-api-deploy.log"
-        Write-HeimdallLog "Redeploy API exited with code $exit (see $republishLogHint and latest republish-api-*.log)" -Level ERROR
-        Set-UiStatus "Redeploy API failed (exit $exit) — check ProgramData\Heimdall\logs\republish-api*"
+    $republishLogDir = Join-Path $env:ProgramData "Heimdall\logs"
+    New-Item -ItemType Directory -Force -Path $republishLogDir | Out-Null
+    $republishLogHint = Join-Path $republishLogDir "republish-api-deploy.log"
+    $logMarker = Get-Date
+    # Pre-create THIS run's session log so we never read cumulative republish-api-deploy.log
+    # (that name matches republish-api-*.log and caused false OK/FAIL from Aug history).
+    $sessionLog = Join-Path $republishLogDir ("republish-api-{0:yyyyMMdd-HHmmss}.log" -f $logMarker)
+    Set-Content -LiteralPath $sessionLog -Value "" -Encoding utf8
+    Write-HeimdallLog "Session log: $sessionLog" -Level INFO
+    # -NoProgressWindow: no WinForms ETA popup — big-ticket lines mirror into this Launch Control console.
+    $psArgs = @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-File", $ps1,
+        "-NoProgressWindow",
+        "-SessionLog", $sessionLog
+    )
+    $alreadyAdmin = Test-IsAdministrator
+    Write-HeimdallLog "Redeploy API: publishing Release build, copying to Program Files (keeps appsettings), restarting HeimdallApi." -Level STEP
+    Write-HeimdallLog "Watch this console for steps (Preparing → Publish → Stop service → Copy → Start → Health). UAC only if needed." -Level INFO
+    try {
+        if ($alreadyAdmin) {
+            Write-HeimdallLog "Already admin — starting hidden republish (no extra progress window)..." -Level STEP
+            Update-UiStep 1 "[...] 2. Republish (already admin)"
+            Set-UiStatus "Redeploying API — see console steps"
+            $p = Start-Process -FilePath "powershell.exe" -ArgumentList $psArgs `
+                -WorkingDirectory (Split-Path -Parent $ps1) -PassThru -WindowStyle Hidden
+        }
+        else {
+            Write-HeimdallLog "Elevation required — accept UAC; progress continues in this console..." -Level STEP
+            Update-UiStep 1 "[...] 2. Elevated republish"
+            Set-UiStatus "Redeploying API — accept UAC; see console steps"
+            $p = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $psArgs `
+                -WorkingDirectory (Split-Path -Parent $ps1) -PassThru -WindowStyle Hidden
+        }
+    }
+    catch {
+        Update-UiStep 1 "[X] 2. Could not start republish"
+        $msg = $_.Exception.Message
+        if ($msg -match 'canceled|cancelled') {
+            Write-HeimdallLog "Redeploy API cancelled at UAC prompt: $msg" -Level ERROR
+            Set-UiStatus "Redeploy cancelled — accept UAC and try again"
+        }
+        else {
+            Write-HeimdallLog "Redeploy API failed to start: $msg" -Level ERROR
+            Set-UiStatus "Redeploy failed to start — see log"
+        }
         return
     }
+    $exit = Wait-ProcessWithUiPump `
+        -Process $p `
+        -StatusText $(if ($alreadyAdmin) { "Redeploying API…" } else { "Redeploying API (UAC)…" }) `
+        -TimeoutSec 900 `
+        -SuccessLogPattern 'HEIMDALL_REDEPLOY_OK' `
+        -LogDir $republishLogDir `
+        -MinLogWriteTime $logMarker `
+        -SessionLogPath $sessionLog `
+        -MirrorRepublishLog
+
+    $latest = Get-Item -LiteralPath $sessionLog -ErrorAction SilentlyContinue
+    if (-not $latest) {
+        $latest = Get-ChildItem -LiteralPath $republishLogDir -Filter "republish-api-*.log" -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Name -match '^republish-api-\d{8}-\d{6}\.log$' -and
+                $_.LastWriteTime -ge $logMarker.AddSeconds(-2)
+            } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+    }
+    $logOk = $false
+    $logFail = $false
+    $logFailMsg = $null
+    if ($latest) {
+        $logOk = [bool](Select-String -LiteralPath $latest.FullName -Pattern 'HEIMDALL_REDEPLOY_OK' -Quiet -ErrorAction SilentlyContinue)
+        $failHit = Select-String -LiteralPath $latest.FullName -Pattern 'HEIMDALL_REDEPLOY_FAIL|\[ERROR\]\s+FAIL:\s*(.+)$' -ErrorAction SilentlyContinue |
+            Select-Object -Last 1
+        if ($failHit) {
+            $logFail = $true
+            if ($failHit.Line -match 'FAIL:\s*(.+)$') { $logFailMsg = $Matches[1].Trim() }
+            else { $logFailMsg = $failHit.Line.Trim() }
+        }
+    }
+
+    if ($null -eq $exit) { $exit = -1 }
+    $succeeded = (($exit -eq 0) -or $logOk) -and -not $logFail
+    if (-not $succeeded) {
+        Update-UiStep 1 "[X] 2. Republish failed (exit $exit)"
+        if ($latest) {
+            $detail = if ($logFailMsg) { $logFailMsg } else { "see $($latest.FullName)" }
+            Write-HeimdallLog "Redeploy API FAILED (exit $exit): $detail" -Level ERROR
+            Write-HeimdallLog "Log: $($latest.FullName) | $republishLogHint" -Level ERROR
+        }
+        else {
+            Write-HeimdallLog "Redeploy API FAILED (exit $exit) — no new republish-api-*.log (UAC denied, or script never started). Try: powershell -NoProfile -File `"$ps1`"" -Level ERROR
+        }
+        Write-HeimdallLog "=== API REDEPLOY FAILED — do not Pack/Deploy until redeploy succeeds (check log: robocopy may have run before start/health failed). ===" -Level ERROR
+        Set-UiStatus "Redeploy API FAILED (exit $exit) — see console + ProgramData\Heimdall\logs\republish-api*"
+        return
+    }
+
+    if ($exit -ne 0 -and $logOk) {
+        Write-HeimdallLog "Elevated process exit was $exit but log shows HEIMDALL_REDEPLOY_OK — treating as success ($($latest.FullName))" -Level WARN
+    }
     Update-UiStep 1 "[OK] 2. Republish finished"
+
+    $dllPath = Join-Path $script:ApiInstallDir "Heimdall.Api.dll"
+    $dllOk = $false
+    $dllStamp = "(missing)"
+    if (Test-Path -LiteralPath $dllPath) {
+        $dllInfo = Get-Item -LiteralPath $dllPath
+        $dllStamp = $dllInfo.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss")
+        # Must be newer than when we started this Redeploy (allow 2 min clock skew / copy lag).
+        $dllOk = $dllInfo.LastWriteTime -ge $logMarker.AddMinutes(-2)
+    }
+
+    if (-not $dllOk) {
+        Update-UiStep 2 "[X] 3. Binaries not updated (DLL $dllStamp)"
+        Write-HeimdallLog "Redeploy claimed OK but Heimdall.Api.dll is still old: $dllPath LastWriteTime=$dllStamp (started at $($logMarker.ToString('HH:mm:ss')))." -Level ERROR
+        Write-HeimdallLog "=== API REDEPLOY NOT VERIFIED — health may still be the previous process. Republish again. ===" -Level ERROR
+        Set-UiStatus "Redeploy NOT verified — DLL timestamp unchanged"
+        return
+    }
 
     $healthUrl = "http://127.0.0.1:5080/api/health"
     try {
         $h = Invoke-RestMethod -Uri $healthUrl -TimeoutSec 10
-        Update-UiStep 2 "[OK] 3. Health OK ($($h.status))"
+        Update-UiStep 2 "[OK] 3. Health OK ($($h.status)) · DLL $dllStamp"
         Write-HeimdallLog "Health $healthUrl -> $($h | ConvertTo-Json -Compress)" -Level OK
-        Set-UiStatus "API redeployed. Health OK."
+        Write-HeimdallLog "=== API REDEPLOY SUCCEEDED === DLL $dllPath @ $dllStamp · service health OK · log $(if ($latest) { $latest.FullName } else { $republishLogHint })" -Level OK
+        Set-UiStatus "API redeploy SUCCEEDED — DLL $dllStamp · health OK"
         Update-HeimdallServiceStatusUi
     }
     catch {
         Update-UiStep 2 "[X] 3. Health check failed: $($_.Exception.Message)"
-        Write-HeimdallLog "Health check failed after redeploy: $($_.Exception.Message)" -Level ERROR
-        Set-UiStatus "Redeploy finished but health check failed — check service / port."
+        Write-HeimdallLog "Health check failed after redeploy (DLL was updated to $dllStamp): $($_.Exception.Message)" -Level ERROR
+        Write-HeimdallLog "=== API REDEPLOY PARTIAL — binaries copied but /api/health failed ===" -Level ERROR
+        Set-UiStatus "Redeploy copied binaries but health check failed — check service / port."
     }
 }
 
@@ -2474,15 +3871,53 @@ function Start-GuidedApiInstall {
     }
     Update-UiStep 0 "[OK] 1. Prerequisites"
 
-    $inputs = Show-InputForm -Title "Heimdall API settings" -Prompt "Confirm settings for this server. Agents will call this host on the chosen port." -Fields ([ordered]@{
-        Port   = "5080"
-        ApiKey = "heimdall-poc-key"
-    }) -AcceptLabel "Install"
+    $existingSettings = Join-Path $script:ApiInstallDir "appsettings.json"
+    $preserveConfig = $false
+    if (Test-Path -LiteralPath $existingSettings) {
+        Write-HeimdallLog "Existing API config found: $existingSettings" -Level INFO
+        $preserveChoice = [System.Windows.Forms.MessageBox]::Show(
+            "An existing API config was found:`r`n$existingSettings`r`n`r`nPreserve it? (recommended — keeps ApiKey, StaffAccess, URLs, etc.)`r`n`r`nYes = preserve config (like Redeploy)`r`nNo = overwrite with values you enter next",
+            "Preserve API config?",
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Question,
+            [System.Windows.Forms.MessageBoxDefaultButton]::Button1)
+        if ($preserveChoice -eq [System.Windows.Forms.DialogResult]::Yes) {
+            $preserveConfig = $true
+            Write-HeimdallLog "User chose to preserve existing appsettings.json" -Level OK
+        }
+        else {
+            Write-HeimdallLog "User chose to overwrite appsettings.json" -Level WARN
+        }
+    }
+
+    $portDefault = "5080"
+    $keyDefault = "heimdall-poc-key"
+    if ($preserveConfig -and (Test-Path -LiteralPath $existingSettings)) {
+        try {
+            $cfg = Get-Content -LiteralPath $existingSettings -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($cfg.Urls -match '(\d{2,5})') { $portDefault = $Matches[1] }
+            elseif ($cfg.Heimdall.LiveDashboardUrl -match ':(\d{2,5})') { $portDefault = $Matches[1] }
+            if ($cfg.Heimdall.ApiKey) { $keyDefault = [string]$cfg.Heimdall.ApiKey }
+        }
+        catch {
+            Write-HeimdallLog "Could not prefill from existing config: $($_.Exception.Message)" -Level WARN
+        }
+    }
+
+    $prompt = if ($preserveConfig) {
+        "Config will be preserved. Port is used for firewall + health check only (appsettings will not be rewritten)."
+    } else {
+        "Confirm settings for this server. Agents will call this host on the chosen port."
+    }
+    $inputs = Show-InputForm -Title "Heimdall API settings" -Prompt $prompt -Fields ([ordered]@{
+        Port   = $portDefault
+        ApiKey = $keyDefault
+    }) -AcceptLabel $(if ($preserveConfig) { "Install (keep config)" } else { "Install" })
     if (-not $inputs) {
         Write-HeimdallLog "API install cancelled by user." -Level WARN
         return
     }
-    Update-UiStep 1 "[OK] 2. Settings Port=$($inputs.Port)"
+    Update-UiStep 1 "[OK] 2. Settings Port=$($inputs.Port)$(if ($preserveConfig) { ' (preserve config)' } else { '' })"
 
     $ps1 = Join-Path $script:ScriptDir "install-api.ps1"
     if (-not (Test-Path $ps1)) {
@@ -2490,9 +3925,15 @@ function Start-GuidedApiInstall {
         return
     }
 
-    Write-HeimdallLog "Launching install-api.ps1 (elevated; progress window + auto-close)..." -Level STEP
+    Write-HeimdallLog "Launching install-api.ps1 (progress window + auto-close)..." -Level STEP
     Update-UiStep 2 "[...] 3. Install HeimdallApi"
-    Set-UiStatus "Installing API - accept UAC; watch progress window"
+    $alreadyAdmin = Test-IsAdministrator
+    if ($alreadyAdmin) {
+        Set-UiStatus "Installing API — already admin (no UAC spawn); watch progress window"
+    }
+    else {
+        Set-UiStatus "Installing API - accept UAC; watch progress window"
+    }
     $installStartedAt = Get-Date
     $installEstimate = $null
     if (Get-Command Get-InstallApiTimingEstimate -ErrorAction SilentlyContinue) {
@@ -2501,7 +3942,17 @@ function Start-GuidedApiInstall {
         Write-HeimdallLog "Estimated API install: ~$estMmSs (done by $($installEstimate.FinishAt.ToString('HH:mm:ss')); baseline $($installEstimate.BaselineSec)s from $($installEstimate.Source))" -Level INFO
     }
     $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$ps1`" -Port $($inputs.Port) -ApiKey `"$($inputs.ApiKey)`" -NoPrompt"
-    $p = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $arg -PassThru
+    if ($preserveConfig) {
+        $arg += " -PreserveConfig"
+        Write-HeimdallLog "Passing -PreserveConfig to install-api.ps1" -Level INFO
+    }
+    if ($alreadyAdmin) {
+        Write-HeimdallLog "Already elevated — running install-api.ps1 in this token (no UAC spawn)." -Level STEP
+        $p = Start-Process -FilePath "powershell.exe" -ArgumentList $arg -WorkingDirectory (Split-Path -Parent $ps1) -PassThru
+    }
+    else {
+        $p = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList $arg -PassThru
+    }
     $installExit = -1
     if ($installEstimate -and (Get-Command Wait-ProcessWithInstallCountdown -ErrorAction SilentlyContinue)) {
         $installExit = Wait-ProcessWithInstallCountdown -Process $p -FinishAt $installEstimate.FinishAt
@@ -2544,6 +3995,182 @@ function Start-GuidedApiInstall {
             "Install may have finished, but health check failed:`r`n$($health.Error)`r`n`r`nCheck the install console and:`r`n$($script:LogPath)",
             "Verify failed", "OK", "Warning") | Out-Null
     }
+}
+
+function Get-LocalInstalledAgentVersionInfo {
+    <#
+    Reads the installed agent on this PC (Program Files\Heimdall\Agent\Heimdall.Agent.exe).
+    ProductVersion matches what Worker reports as AgentVersion. Build time uses the exe
+    LastWriteTime (publish/copy time stamped on disk — .NET packs do not embed a separate build date).
+    #>
+    $exe = Join-Path $script:AgentInstallDir "Heimdall.Agent.exe"
+    $result = [ordered]@{
+        Installed      = $false
+        ExePath        = $exe
+        ProductVersion = $null
+        FileVersion    = $null
+        BuildDateTime  = $null
+        Error          = $null
+    }
+    if (-not (Test-Path -LiteralPath $exe)) {
+        return [pscustomobject]$result
+    }
+    try {
+        $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+        $fi = Get-Item -LiteralPath $exe
+        $result.Installed = $true
+        $result.ProductVersion = if (-not [string]::IsNullOrWhiteSpace($info.ProductVersion)) {
+            $info.ProductVersion.Trim()
+        } else { $null }
+        $result.FileVersion = if (-not [string]::IsNullOrWhiteSpace($info.FileVersion)) {
+            $info.FileVersion.Trim()
+        } else { $null }
+        $result.BuildDateTime = $fi.LastWriteTime
+    }
+    catch {
+        $result.Error = $_.Exception.Message
+    }
+    return [pscustomobject]$result
+}
+
+function Get-LocalInstalledApiVersionInfo {
+    <#
+    Reads the installed API on this PC (Program Files\Heimdall\Api\Heimdall.Api.exe).
+    ProductVersion matches /api/health productVersion (AssemblyInformationalVersion).
+    #>
+    $exe = Join-Path $script:ApiInstallDir "Heimdall.Api.exe"
+    $result = [ordered]@{
+        Installed      = $false
+        ExePath        = $exe
+        ProductVersion = $null
+        FileVersion    = $null
+        BuildDateTime  = $null
+        Error          = $null
+    }
+    if (-not (Test-Path -LiteralPath $exe)) {
+        return [pscustomobject]$result
+    }
+    try {
+        $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+        $fi = Get-Item -LiteralPath $exe
+        $result.Installed = $true
+        $result.ProductVersion = if (-not [string]::IsNullOrWhiteSpace($info.ProductVersion)) {
+            $info.ProductVersion.Trim()
+        } else { $null }
+        $result.FileVersion = if (-not [string]::IsNullOrWhiteSpace($info.FileVersion)) {
+            $info.FileVersion.Trim()
+        } else { $null }
+        $result.BuildDateTime = $fi.LastWriteTime
+    }
+    catch {
+        $result.Error = $_.Exception.Message
+    }
+    return [pscustomobject]$result
+}
+
+function Resolve-LaunchControlApiBaseUrl {
+    $settings = Read-AgentAppSettingsFromDisk
+    if ($settings.Ok -and -not [string]::IsNullOrWhiteSpace($settings.ApiBaseUrl)) {
+        return (Normalize-ApiUrl $settings.ApiBaseUrl)
+    }
+    $last = Get-LastInstallSettings
+    if ($last -and $last.apiUrl -and -not [string]::IsNullOrWhiteSpace([string]$last.apiUrl)) {
+        return (Normalize-ApiUrl ([string]$last.apiUrl))
+    }
+    $exe = Join-Path $script:ApiInstallDir "Heimdall.Api.exe"
+    if (Test-Path -LiteralPath $exe) {
+        return "http://localhost:5080"
+    }
+    return $null
+}
+
+function Get-LaunchControlApiVersionDisplay {
+    param([switch]$ProbeHealth)
+    $local = Get-LocalInstalledApiVersionInfo
+    $url = Resolve-LaunchControlApiBaseUrl
+    $healthVer = $null
+    $healthOk = $false
+    if ($ProbeHealth -and $url) {
+        $health = Test-ApiHealth -ApiUrl $url -TimeoutSec 2
+        if ($health.Ok -and $health.Payload) {
+            $pv = [string]$health.Payload.productVersion
+            if (-not [string]::IsNullOrWhiteSpace($pv)) {
+                $healthOk = $true
+                $healthVer = ($pv -split '\+', 2)[0].Trim()
+            }
+        }
+    }
+    $localPv = $null
+    if ($local.ProductVersion) {
+        $localPv = ($local.ProductVersion -split '\+', 2)[0].Trim()
+    }
+    $text = $null
+    if ($healthVer) {
+        $text = "API v$healthVer"
+        if ($url) { $text += " · $url" }
+    }
+    elseif ($local.Installed -and $localPv) {
+        $builtShort = if ($local.BuildDateTime) { $local.BuildDateTime.ToString("yyyy-MM-dd HH:mm") } else { $null }
+        $text = "API v$localPv installed"
+        if ($builtShort) { $text += " · built $builtShort" }
+        if ($url) { $text += " · not reachable ($url)" }
+    }
+    elseif ($url) {
+        $text = "API version unknown · not reachable ($url)"
+    }
+    else {
+        $text = "API not installed on this PC"
+    }
+    return [pscustomobject]@{
+        Text          = $text
+        Local         = $local
+        Url           = $url
+        HealthVersion = $healthVer
+        HealthOk      = $healthOk
+    }
+}
+
+function Write-ApiVersionToConsole {
+    param([switch]$ProbeHealth)
+    $info = Get-LaunchControlApiVersionDisplay -ProbeHealth:$ProbeHealth
+    $level = if ($info.HealthOk -or ($info.Local -and $info.Local.Installed)) { "OK" } else { "WARN" }
+    Write-HeimdallLog "API version:      $($info.Text)" -Level $level
+    if ($info.Local -and $info.Local.Installed) {
+        Write-HeimdallLog "API binary:       $($info.Local.ExePath)" -Level INFO
+    }
+    return $info
+}
+
+function Write-LocalClientVersionToConsole {
+    <#
+    Clear banner in the Setup progress log (and disk log) for local installed client version.
+    #>
+    $info = Get-LocalInstalledAgentVersionInfo
+    Write-HeimdallLog "---------- Local client (this PC) ----------" -Level STEP
+    if ($info.Error) {
+        Write-HeimdallLog "Could not read installed agent: $($info.Error)" -Level WARN
+        Write-HeimdallLog "Path checked: $($info.ExePath)" -Level INFO
+        Write-HeimdallLog "-------------------------------------------" -Level STEP
+        return $info
+    }
+    if (-not $info.Installed) {
+        Write-HeimdallLog "Installed agent:  not found" -Level WARN
+        Write-HeimdallLog "Expected path:    $($info.ExePath)" -Level INFO
+        Write-HeimdallLog "-------------------------------------------" -Level STEP
+        return $info
+    }
+    $ver = if ($info.ProductVersion) { $info.ProductVersion } else { "(unknown)" }
+    $built = if ($info.BuildDateTime) {
+        $info.BuildDateTime.ToString("yyyy-MM-dd HH:mm:ss")
+    } else { "(unknown)" }
+    Write-HeimdallLog "Client version:   $ver" -Level OK
+    Write-HeimdallLog "Build date/time:  $built  (exe LastWriteTime)" -Level OK
+    if ($info.FileVersion -and $info.FileVersion -ne $info.ProductVersion) {
+        Write-HeimdallLog "File version:     $($info.FileVersion)" -Level INFO
+    }
+    Write-HeimdallLog "Binary:           $($info.ExePath)" -Level INFO
+    Write-HeimdallLog "-------------------------------------------" -Level STEP
+    return $info
 }
 
 function Get-BuiltAgentProductVersion {
@@ -2627,6 +4254,536 @@ function Publish-ClientVersionToApi {
     }
 }
 
+function Invoke-ClientPackRefreshOnApi {
+    <#
+    After Launch Control packs to dist\Heimdall-Client (same folder the API uses), tell the API to
+    drop its zip cache and re-read fingerprints so Deploy unlocks without a redundant Pack (N+1).
+    #>
+    param(
+        [string]$ApiUrl,
+        [string]$ApiKey
+    )
+
+    if (-not $ApiUrl) {
+        $settings = Read-AgentAppSettingsFromDisk
+        if ($settings.Ok -and -not [string]::IsNullOrWhiteSpace($settings.ApiBaseUrl)) {
+            $ApiUrl = $settings.ApiBaseUrl
+            if (-not $ApiKey) { $ApiKey = $settings.ApiKey }
+        }
+    }
+    if (-not $ApiUrl) {
+        $last = Get-LastInstallSettings
+        if ($last -and $last.apiUrl) { $ApiUrl = [string]$last.apiUrl }
+    }
+    if (-not $ApiKey) { $ApiKey = "heimdall-poc-key" }
+
+    if ([string]::IsNullOrWhiteSpace($ApiUrl)) {
+        Write-HeimdallLog "Skipped API pack refresh (no known API URL)." -Level WARN
+        return [pscustomobject]@{ Ok = $false; Status = $null; DeployUnlocked = $false; Error = "No API URL known" }
+    }
+
+    $base = Normalize-ApiUrl $ApiUrl
+    $uri = "$base/api/admin/client-pack/refresh"
+    try {
+        $headers = @{ "X-Heimdall-Key" = $ApiKey }
+        $resp = Invoke-RestMethod -Uri $uri -Headers $headers -Method Post -TimeoutSec 60
+        $unlocked = [bool]$resp.deployUnlocked
+        $status = [string]$resp.status
+        Write-HeimdallLog "API pack refresh: status=$status deployUnlocked=$unlocked folder=$($resp.packFolder)" -Level $(if ($unlocked) { "OK" } else { "WARN" })
+        if (-not $unlocked -and $resp.message) {
+            Write-HeimdallLog "API pack message: $($resp.message)" -Level WARN
+        }
+        return [pscustomobject]@{
+            Ok             = $true
+            Status         = $status
+            DeployUnlocked = $unlocked
+            Message        = [string]$resp.message
+            Error          = $null
+        }
+    }
+    catch {
+        Write-HeimdallLog "API pack refresh failed ($uri): $($_.Exception.Message)" -Level WARN
+        return [pscustomobject]@{ Ok = $false; Status = $null; DeployUnlocked = $false; Error = $_.Exception.Message }
+    }
+}
+
+function Resolve-LaunchControlApiEndpoint {
+    param(
+        [string]$ApiUrl,
+        [string]$ApiKey
+    )
+
+    if (-not $ApiUrl) {
+        $settings = Read-AgentAppSettingsFromDisk
+        if ($settings.Ok -and -not [string]::IsNullOrWhiteSpace($settings.ApiBaseUrl)) {
+            $ApiUrl = $settings.ApiBaseUrl
+            if (-not $ApiKey) { $ApiKey = $settings.ApiKey }
+        }
+    }
+    if (-not $ApiUrl) {
+        $last = Get-LastInstallSettings
+        if ($last -and $last.apiUrl) { $ApiUrl = [string]$last.apiUrl }
+    }
+    if (-not $ApiKey) { $ApiKey = "heimdall-poc-key" }
+
+    return [pscustomobject]@{
+        ApiUrl = $ApiUrl
+        ApiKey = $ApiKey
+        Ok     = -not [string]::IsNullOrWhiteSpace($ApiUrl)
+    }
+}
+
+function Invoke-ClientPackDepositOnApi {
+    <#
+    Queue DepositClientPack on enrolled agents via POST /api/admin/client-pack/deposit.
+    Agents pull the Ready pack from the API into C:\Temp\Heimdall-Client-v{version}-{yyyyMMdd-HHmmss}
+    for manual Install.lnk — not SMB/robocopy, not silent UpdateClient.
+    #>
+    param(
+        [Parameter(Mandatory)][string[]]$Hostnames,
+        [string]$ApiUrl,
+        [string]$ApiKey
+    )
+
+    $ep = Resolve-LaunchControlApiEndpoint -ApiUrl $ApiUrl -ApiKey $ApiKey
+    if (-not $ep.Ok) {
+        Write-HeimdallLog "Deposit via API: no known API URL." -Level ERROR
+        return [pscustomobject]@{
+            Ok      = $false
+            Queued  = 0
+            Skipped = 0
+            Errors  = 0
+            Message = "No API URL known (install agent or set last API URL)"
+            Results = @()
+            Error   = "No API URL known"
+        }
+    }
+
+    $base = Normalize-ApiUrl $ep.ApiUrl
+    $uri = "$base/api/admin/client-pack/deposit"
+    $bodyObj = @{ hostnames = @($Hostnames | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
+    $json = $bodyObj | ConvertTo-Json -Depth 4 -Compress
+    try {
+        $headers = @{
+            "X-Heimdall-Key" = $ep.ApiKey
+            "Content-Type"   = "application/json"
+        }
+        $resp = Invoke-RestMethod -Uri $uri -Headers $headers -Method Post -Body $json -TimeoutSec 120
+        $queued = [int]$resp.queued
+        $skipped = [int]$resp.skipped
+        $errors = [int]$resp.errors
+        $message = [string]$resp.message
+        Write-HeimdallLog "Deposit via API: queued=$queued skipped=$skipped errors=$errors — $message" -Level $(if ($queued -gt 0 -and $errors -eq 0) { "OK" } else { "WARN" })
+        return [pscustomobject]@{
+            Ok      = $true
+            Queued  = $queued
+            Skipped = $skipped
+            Errors  = $errors
+            Message = $message
+            Results = @($resp.results)
+            Error   = $null
+        }
+    }
+    catch {
+        $err = $_.Exception.Message
+        $detail = $null
+        try {
+            if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+                $parsed = $_.ErrorDetails.Message | ConvertFrom-Json -ErrorAction SilentlyContinue
+                if ($parsed -and $parsed.message) { $detail = [string]$parsed.message }
+                elseif ($parsed) {
+                    return [pscustomobject]@{
+                        Ok      = $true
+                        Queued  = [int]$parsed.queued
+                        Skipped = [int]$parsed.skipped
+                        Errors  = [int]$parsed.errors
+                        Message = [string]$parsed.message
+                        Results = @($parsed.results)
+                        Error   = $null
+                    }
+                }
+            }
+        }
+        catch { }
+        Write-HeimdallLog "Deposit via API failed ($uri): $err$(if ($detail) { " — $detail" })" -Level ERROR
+        return [pscustomobject]@{
+            Ok      = $false
+            Queued  = 0
+            Skipped = 0
+            Errors  = 0
+            Message = $(if ($detail) { $detail } else { $err })
+            Results = @()
+            Error   = $err
+        }
+    }
+}
+
+function Deposit-ClientPackViaApi {
+    Write-HeimdallLog "Deposit client pack via API (agent pull to C:\Temp\Heimdall-Client-v{version}-{timestamp})" -Level STEP
+    Set-UiSteps @(
+        '[ ] 1. Choose target(s) - ad-hoc list, remembered hosts, and/or groups',
+        '[ ] 2. Queue DepositClientPack on API',
+        '[ ] 3. Summarize API result'
+    )
+    Set-UiStatus "Deposit pack via API..."
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = "Deposit pack via API"
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $form.MaximizeBox = $false
+    $form.MinimizeBox = $false
+    $form.Width = 640
+    $form.Height = 660
+    $form.Font = New-Object System.Drawing.Font("Segoe UI", [single]9)
+
+    $lblAdhoc = New-Object System.Windows.Forms.Label
+    $lblAdhoc.Text = "Ad-hoc hosts (paste a list — comma, semicolon, or newline separated):"
+    $lblAdhoc.Left = 16; $lblAdhoc.Top = 12; $lblAdhoc.Width = 600; $lblAdhoc.Height = 18
+    $form.Controls.Add($lblAdhoc)
+
+    $adhocBox = New-Object System.Windows.Forms.TextBox
+    $adhocBox.Left = 16; $adhocBox.Top = 32; $adhocBox.Width = 600; $adhocBox.Height = 54
+    $adhocBox.Multiline = $true
+    $adhocBox.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
+    $adhocBox.AcceptsReturn = $true
+    $form.Controls.Add($adhocBox)
+
+    $lblGroups = New-Object System.Windows.Forms.Label
+    $lblGroups.Text = "Groups (check = deposit to ALL members of that group):"
+    $lblGroups.Left = 16; $lblGroups.Top = 94; $lblGroups.Width = 280; $lblGroups.Height = 18
+    $form.Controls.Add($lblGroups)
+
+    $groupsSelectAllBtn = New-Object System.Windows.Forms.Button
+    $groupsSelectAllBtn.Text = "Select all"
+    $groupsSelectAllBtn.Left = 300; $groupsSelectAllBtn.Top = 90; $groupsSelectAllBtn.Width = 88; $groupsSelectAllBtn.Height = 24
+    $form.Controls.Add($groupsSelectAllBtn)
+
+    $groupsDeselectAllBtn = New-Object System.Windows.Forms.Button
+    $groupsDeselectAllBtn.Text = "Deselect all"
+    $groupsDeselectAllBtn.Left = 392; $groupsDeselectAllBtn.Top = 90; $groupsDeselectAllBtn.Width = 88; $groupsDeselectAllBtn.Height = 24
+    $form.Controls.Add($groupsDeselectAllBtn)
+
+    $manageBtn = New-Object System.Windows.Forms.Button
+    $manageBtn.Text = "Manage groups..."
+    $manageBtn.Left = 484; $manageBtn.Top = 90; $manageBtn.Width = 132; $manageBtn.Height = 24
+    $form.Controls.Add($manageBtn)
+
+    $groupsList = New-Object System.Windows.Forms.CheckedListBox
+    $groupsList.Left = 16; $groupsList.Top = 116; $groupsList.Width = 600; $groupsList.Height = 90
+    $groupsList.CheckOnClick = $true
+    $form.Controls.Add($groupsList)
+
+    $lblHosts = New-Object System.Windows.Forms.Label
+    $lblHosts.Text = "Remembered hosts (by group, IP ascending within each group):"
+    $lblHosts.Left = 16; $lblHosts.Top = 214; $lblHosts.Width = 280; $lblHosts.Height = 18
+    $form.Controls.Add($lblHosts)
+
+    $hostsSelectAllBtn = New-Object System.Windows.Forms.Button
+    $hostsSelectAllBtn.Text = "Select all"
+    $hostsSelectAllBtn.Left = 300; $hostsSelectAllBtn.Top = 210; $hostsSelectAllBtn.Width = 88; $hostsSelectAllBtn.Height = 24
+    $form.Controls.Add($hostsSelectAllBtn)
+
+    $hostsDeselectAllBtn = New-Object System.Windows.Forms.Button
+    $hostsDeselectAllBtn.Text = "Deselect all"
+    $hostsDeselectAllBtn.Left = 392; $hostsDeselectAllBtn.Top = 210; $hostsDeselectAllBtn.Width = 88; $hostsDeselectAllBtn.Height = 24
+    $form.Controls.Add($hostsDeselectAllBtn)
+
+    $hostsList = New-Object System.Windows.Forms.CheckedListBox
+    $hostsList.Left = 16; $hostsList.Top = 236; $hostsList.Width = 600; $hostsList.Height = 190
+    $hostsList.CheckOnClick = $true
+    $form.Controls.Add($hostsList)
+
+    $script:DepositDialogHostRows = @()
+
+    $forgetBtn = New-Object System.Windows.Forms.Button
+    $forgetBtn.Text = "Forget checked host(s)"
+    $forgetBtn.Left = 16; $forgetBtn.Top = 434; $forgetBtn.Width = 170; $forgetBtn.Height = 26
+    $form.Controls.Add($forgetBtn)
+
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Left = 16; $hint.Top = 466; $hint.Width = 600; $hint.Height = 48
+    $hint.Text = "Queues DepositClientPack on the API. Each enrolled agent downloads the Ready pack to C:\Temp\Heimdall-Client-v{version}-{yyyyMMdd-HHmmss} for manual Install.lnk. Does not replace HeimdallAgent and does not use SMB/robocopy."
+    $form.Controls.Add($hint)
+
+    function Set-DepositCheckedListBoxAll {
+        param(
+            [Parameter(Mandatory)][System.Windows.Forms.CheckedListBox]$List,
+            [Parameter(Mandatory)][bool]$Checked,
+            [scriptblock]$IncludeIndex = $null
+        )
+        for ($i = 0; $i -lt $List.Items.Count; $i++) {
+            if ($IncludeIndex -and -not (& $IncludeIndex $i)) { continue }
+            $List.SetItemChecked($i, $Checked)
+        }
+    }
+
+    function Update-DepositDialogLists {
+        $groupsList.Items.Clear()
+        foreach ($g in (Get-PushGroups)) {
+            $count = @($g.hosts).Count
+            [void]$groupsList.Items.Add("$($g.name)  ($count host$(if ($count -ne 1) { 's' }))")
+        }
+
+        $hostsList.Items.Clear()
+        # Use ArrayList (not List[object]): @($genericList) throws "Argument types do not match" on Windows PowerShell 5.1.
+        $rows = New-Object System.Collections.ArrayList
+        $allHosts = @(Get-PushHosts)
+        $hostByName = @{}
+        foreach ($h in $allHosts) {
+            if ($h.host) { $hostByName[[string]$h.host] = $h }
+        }
+        $placed = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+        foreach ($g in (Get-PushGroups)) {
+            $members = [string[]]@($g.hosts | ForEach-Object { [string]$_ } | Where-Object { $_ -and $hostByName.ContainsKey($_) })
+            if ($members.Count -eq 0) { continue }
+            $sortedMembers = @(Sort-PushHostNamesByIp -HostNames $members)
+            [void]$rows.Add([pscustomobject]@{ Kind = "header"; Host = $null; Label = ("-- {0} ({1}) --" -f $g.name, $sortedMembers.Count) })
+            foreach ($hnRaw in $sortedMembers) {
+                $hn = [string]$hnRaw
+                if (-not $placed.Add($hn)) { continue }
+                $otherGroups = @(Get-PushGroupsForHost -TargetHost $hn | Where-Object { $_ -ne $g.name })
+                $ipInfo = Get-PushHostIpSortInfo -HostName $hn
+                $label = $hn
+                if ($ipInfo.IpText -and ($ipInfo.IpText -ne $hn)) {
+                    $label = "$hn  ($($ipInfo.IpText))"
+                }
+                if ($otherGroups.Count -gt 0) {
+                    $label = "$label  [also: $($otherGroups -join ', ')]"
+                }
+                [void]$rows.Add([pscustomobject]@{ Kind = "host"; Host = $hn; Label = $label })
+            }
+        }
+
+        $ungrouped = [string[]]@($allHosts | ForEach-Object { [string]$_.host } | Where-Object {
+                $_ -and -not $placed.Contains($_)
+            })
+        if ($ungrouped.Count -gt 0) {
+            $sortedUngrouped = @(Sort-PushHostNamesByIp -HostNames $ungrouped)
+            [void]$rows.Add([pscustomobject]@{ Kind = "header"; Host = $null; Label = ("-- Ungrouped ({0}) --" -f $sortedUngrouped.Count) })
+            foreach ($hnRaw in $sortedUngrouped) {
+                $hn = [string]$hnRaw
+                if (-not $placed.Add($hn)) { continue }
+                $ipInfo = Get-PushHostIpSortInfo -HostName $hn
+                $label = $hn
+                if ($ipInfo.IpText -and ($ipInfo.IpText -ne $hn)) {
+                    $label = "$hn  ($($ipInfo.IpText))"
+                }
+                [void]$rows.Add([pscustomobject]@{ Kind = "host"; Host = $hn; Label = $label })
+            }
+        }
+
+        $script:DepositDialogHostRows = @($rows.ToArray())
+        foreach ($row in $script:DepositDialogHostRows) {
+            [void]$hostsList.Items.Add([string]$row.Label)
+        }
+    }
+    Update-DepositDialogLists
+
+    $hostsList.Add_ItemCheck({
+        param($sender, $e)
+        if ($e.Index -lt 0 -or $e.Index -ge $script:DepositDialogHostRows.Count) { return }
+        if ($script:DepositDialogHostRows[$e.Index].Kind -eq "header") {
+            $e.NewValue = [System.Windows.Forms.CheckState]::Unchecked
+        }
+    })
+
+    $groupsSelectAllBtn.Add_Click({ Set-DepositCheckedListBoxAll -List $groupsList -Checked $true })
+    $groupsDeselectAllBtn.Add_Click({ Set-DepositCheckedListBoxAll -List $groupsList -Checked $false })
+    $hostsSelectAllBtn.Add_Click({
+        Set-DepositCheckedListBoxAll -List $hostsList -Checked $true -IncludeIndex {
+            param($i)
+            $i -lt $script:DepositDialogHostRows.Count -and $script:DepositDialogHostRows[$i].Kind -eq "host"
+        }
+    })
+    $hostsDeselectAllBtn.Add_Click({ Set-DepositCheckedListBoxAll -List $hostsList -Checked $false })
+
+    $manageBtn.Add_Click({
+        Show-ManagePushGroupsDialog
+        Update-DepositDialogLists
+    })
+
+    $forgetBtn.Add_Click({
+        $toForget = @()
+        foreach ($i in $hostsList.CheckedIndices) {
+            if ($i -lt $script:DepositDialogHostRows.Count -and $script:DepositDialogHostRows[$i].Kind -eq "host") {
+                $toForget += $script:DepositDialogHostRows[$i].Host
+            }
+        }
+        if ($toForget.Count -eq 0) {
+            [System.Windows.Forms.MessageBox]::Show(
+                "Check one or more remembered hosts first.",
+                "Nothing selected",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+            return
+        }
+        $confirm = [System.Windows.Forms.MessageBox]::Show(
+            "Forget $($toForget.Count) remembered host(s)?`r`n`r`n" + ($toForget -join "`r`n"),
+            "Forget hosts", [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+        if ($confirm -eq [System.Windows.Forms.DialogResult]::Yes) {
+            foreach ($h in $toForget) { Remove-PushHost -TargetHost $h }
+            Update-DepositDialogLists
+        }
+    })
+
+    $depositBtn = New-Object System.Windows.Forms.Button
+    $depositBtn.Text = "Deposit"
+    $depositBtn.Left = 426; $depositBtn.Top = 530; $depositBtn.Width = 90; $depositBtn.Height = 30
+    $depositBtn.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $form.AcceptButton = $depositBtn
+    $form.Controls.Add($depositBtn)
+
+    $cancelBtn = New-Object System.Windows.Forms.Button
+    $cancelBtn.Text = "Cancel"
+    $cancelBtn.Left = 526; $cancelBtn.Top = 530; $cancelBtn.Width = 90; $cancelBtn.Height = 30
+    $cancelBtn.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $form.CancelButton = $cancelBtn
+    $form.Controls.Add($cancelBtn)
+
+    $result = $form.ShowDialog()
+    if ($result -ne [System.Windows.Forms.DialogResult]::OK) {
+        Write-HeimdallLog "Deposit via API cancelled." -Level WARN
+        return
+    }
+
+    $targets = New-Object System.Collections.Generic.List[string]
+    $seenTargets = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    function Add-DepositTargetToList([string]$CandidateHost) {
+        $norm = $CandidateHost.Trim().TrimEnd('\')
+        if ([string]::IsNullOrWhiteSpace($norm)) { return }
+        if ($seenTargets.Add($norm)) { [void]$targets.Add($norm) }
+    }
+
+    foreach ($h in (ConvertTo-PushHostList -RawText $adhocBox.Text)) { Add-DepositTargetToList $h }
+
+    $allGroupsNow = @(Get-PushGroups)
+    foreach ($i in $groupsList.CheckedIndices) {
+        if ($i -lt $allGroupsNow.Count) {
+            foreach ($h in @($allGroupsNow[$i].hosts)) { Add-DepositTargetToList $h }
+        }
+    }
+
+    foreach ($i in $hostsList.CheckedIndices) {
+        if ($i -lt $script:DepositDialogHostRows.Count -and $script:DepositDialogHostRows[$i].Kind -eq "host") {
+            Add-DepositTargetToList $script:DepositDialogHostRows[$i].Host
+        }
+    }
+
+    if ($targets.Count -eq 0) {
+        Write-HeimdallLog "Deposit cancelled: no targets selected." -Level WARN
+        [System.Windows.Forms.MessageBox]::Show(
+            "Enter at least one ad-hoc host, or check a group / remembered host.",
+            "No targets selected", "OK", "Warning") | Out-Null
+        return
+    }
+
+    Update-UiStep 0 "[OK] 1. $($targets.Count) target(s) selected"
+
+    if ($targets.Count -gt 1) {
+        $preview = ($targets | Select-Object -First 15) -join "`r`n"
+        if ($targets.Count -gt 15) { $preview += "`r`n... and $($targets.Count - 15) more" }
+        $confirm = [System.Windows.Forms.MessageBox]::Show(
+            "Queue DepositClientPack for $($targets.Count) machine(s)?`r`n`r`nAgents will download the Ready pack to C:\Temp\Heimdall-Client-v{version}-{yyyyMMdd-HHmmss} (manual Install.lnk — not silent Deploy).`r`n`r`n$preview",
+            "Confirm deposit via API",
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Question)
+        if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) {
+            Write-HeimdallLog "Deposit cancelled at confirmation ($($targets.Count) targets)." -Level WARN
+            return
+        }
+    }
+
+    Set-UiStatus "Calling API deposit for $($targets.Count) host(s)..."
+    $apiResult = Invoke-ClientPackDepositOnApi -Hostnames @($targets)
+    Update-UiStep 1 $(if ($apiResult.Ok) { "[OK] 2. API deposit called" } else { "[X] 2. API deposit failed" })
+
+    $summaryLines = New-Object System.Collections.Generic.List[string]
+    if (-not $apiResult.Ok) {
+        $summaryLines.Add("API call failed: $($apiResult.Message)")
+    }
+    else {
+        $summaryLines.Add($apiResult.Message)
+        $summaryLines.Add("Queued=$($apiResult.Queued)  Skipped=$($apiResult.Skipped)  Errors=$($apiResult.Errors)")
+        foreach ($r in @($apiResult.Results)) {
+            $hostName = if ($r.hostname) { $r.hostname } elseif ($r.Hostname) { $r.Hostname } else { "?" }
+            $outcome = if ($r.outcome) { $r.outcome } elseif ($r.Outcome) { $r.Outcome } else { "?" }
+            $detail = if ($r.detail) { $r.detail } elseif ($r.Detail) { $r.Detail } else { "" }
+            $summaryLines.Add("[$outcome] ${hostName}: $detail")
+            Add-PushHost -TargetHost $hostName -LastResult ("Deposit:$outcome")
+        }
+    }
+
+    Update-UiStep 2 "[OK] 3. Summary ready"
+    Set-UiStatus $(if ($apiResult.Ok -and $apiResult.Queued -gt 0) { "Deposit queued: $($apiResult.Queued)" } else { "Deposit finished with issues" })
+    Write-HeimdallLog ($summaryLines -join " | ") -Level $(if ($apiResult.Ok -and $apiResult.Errors -eq 0) { "OK" } else { "WARN" })
+    [System.Windows.Forms.MessageBox]::Show(
+        ($summaryLines -join "`r`n") + "`r`n`r`nAgents extract to C:\Temp\Heimdall-Client-v{version}-{yyyyMMdd-HHmmss} then run Install.lnk there.`r`nLog: $($script:LogPath)",
+        "Deposit pack via API — summary",
+        "OK",
+        $(if ($apiResult.Ok -and $apiResult.Errors -eq 0 -and $apiResult.Queued -gt 0) { "Information" } else { "Warning" })) | Out-Null
+}
+
+function Read-PackApiBakeChoice {
+    <#
+      Returns @{ Url = string|null; ForceOnUpdate = bool; Cancelled = bool }
+      Blank URL = do not bake (VPN-safe updates). Non-blank optionally force on Deploy.
+    #>
+    # Non-interactive / API pack: honor env only (no UI).
+    if ($env:HEIMDALL_PACK_FROM_API -eq "1") {
+        $envUrl = if ($env:HEIMDALL_PACK_API_URL) { $env:HEIMDALL_PACK_API_URL.Trim() } else { "" }
+        $force = ($env:HEIMDALL_PACK_FORCE_API_URL -eq "1")
+        return @{ Url = $envUrl; ForceOnUpdate = $force; Cancelled = $false }
+    }
+
+    $hint = Get-DefaultCollectorApiUrl
+    $prompt = @(
+        "API URL for this pack (blank = don't bake / don't change on update).",
+        "",
+        "If you enter a URL: fresh Install.lnk / silent install defaults use it,",
+        "and Set-ApiUrl.lnk is pre-filled. Silent Deploy still keeps each agent's",
+        "existing URL unless you choose Force on the next prompt (VPN agents).",
+        "",
+        "Example: $hint"
+    ) -join "`r`n"
+
+    $inputs = Show-InputForm `
+        -Title "Pack API base URL" `
+        -Prompt $prompt `
+        -Fields ([ordered]@{ ApiUrl = "" }) `
+        -AcceptLabel "Continue"
+    if ($null -eq $inputs) {
+        return @{ Url = $null; ForceOnUpdate = $false; Cancelled = $true }
+    }
+
+    $url = if ($inputs.ApiUrl) { [string]$inputs.ApiUrl.Trim() } else { "" }
+    if ([string]::IsNullOrWhiteSpace($url)) {
+        Write-HeimdallLog "Pack API bake: blank (preserve agent URL on update; Set-ApiUrl still in pack)" -Level INFO
+        return @{ Url = ""; ForceOnUpdate = $false; Cancelled = $false }
+    }
+
+    if ($url -notmatch '^https?://') {
+        [System.Windows.Forms.MessageBox]::Show(
+            "URL must start with http:// or https://`r`n`r`nGot: $url",
+            "Invalid API URL", "OK", "Warning") | Out-Null
+        return @{ Url = $null; ForceOnUpdate = $false; Cancelled = $true }
+    }
+
+    $forceAsk = [System.Windows.Forms.MessageBox]::Show(
+        ("Bake URL:`r`n  {0}`r`n`r`nAlso FORCE this URL on silent Deploy/update?`r`n`r`nYes = overwrite every agent's ApiBaseUrl (breaks VPN agents pointed elsewhere).`r`nNo  = new installs only; updates keep each agent's existing URL (recommended)." -f $url.TrimEnd("/")),
+        "Force API URL on update?",
+        [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
+        [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($forceAsk -eq [System.Windows.Forms.DialogResult]::Cancel) {
+        return @{ Url = $null; ForceOnUpdate = $false; Cancelled = $true }
+    }
+
+    $force = ($forceAsk -eq [System.Windows.Forms.DialogResult]::Yes)
+    Write-HeimdallLog ("Pack API bake: url={0} forceOnUpdate={1}" -f $url.TrimEnd("/"), $force) -Level INFO
+    return @{ Url = $url.TrimEnd("/"); ForceOnUpdate = $force; Cancelled = $false }
+}
+
 function Start-GuidedPack {
     param(
         [switch]$OfferInstallAfter
@@ -2650,6 +4807,13 @@ function Start-GuidedPack {
     }
     Update-UiStep 0 "[OK] 1. Prerequisites"
 
+    $bake = Read-PackApiBakeChoice
+    if ($bake.Cancelled) {
+        Write-HeimdallLog "Pack cancelled at API URL prompt" -Level WARN
+        Set-UiStatus "Pack cancelled"
+        return $false
+    }
+
     $cmd = Join-Path $script:ScriptDir "Pack-WorkstationCollector.cmd"
     if (-not (Test-Path $cmd)) {
         Write-HeimdallLog "Pack-WorkstationCollector.cmd missing" -Level ERROR
@@ -2659,7 +4823,25 @@ function Start-GuidedPack {
     Write-HeimdallLog "Running pack (console window; no pause when launched from Setup)..." -Level STEP
     Update-UiStep 1 "[...] 2. Publishing..."
     $prevNoPause = $env:HEIMDALL_NOPAUSE
+    $prevForceVer = $env:HEIMDALL_CLIENT_PRODUCT_VERSION
+    $prevPackApi = $env:HEIMDALL_PACK_API_URL
+    $prevPackForce = $env:HEIMDALL_PACK_FORCE_API_URL
     $env:HEIMDALL_NOPAUSE = "1"
+    # Pack always resolves N+1; clear any leftover ForceVersion pin from the machine/session.
+    Remove-Item env:HEIMDALL_CLIENT_PRODUCT_VERSION -ErrorAction SilentlyContinue
+    if ([string]::IsNullOrWhiteSpace([string]$bake.Url)) {
+        Remove-Item env:HEIMDALL_PACK_API_URL -ErrorAction SilentlyContinue
+        Remove-Item env:HEIMDALL_PACK_FORCE_API_URL -ErrorAction SilentlyContinue
+    }
+    else {
+        $env:HEIMDALL_PACK_API_URL = [string]$bake.Url
+        if ($bake.ForceOnUpdate) {
+            $env:HEIMDALL_PACK_FORCE_API_URL = "1"
+        }
+        else {
+            Remove-Item env:HEIMDALL_PACK_FORCE_API_URL -ErrorAction SilentlyContinue
+        }
+    }
     try {
         $p = Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$cmd`"" -WorkingDirectory $script:ScriptDir -PassThru
         $exit = Wait-ProcessWithUiPump -Process $p -StatusText "Creating client pack (watch console window)..."
@@ -2671,6 +4853,24 @@ function Start-GuidedPack {
         }
         else {
             $env:HEIMDALL_NOPAUSE = $prevNoPause
+        }
+        if ($null -eq $prevForceVer) {
+            Remove-Item env:HEIMDALL_CLIENT_PRODUCT_VERSION -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:HEIMDALL_CLIENT_PRODUCT_VERSION = $prevForceVer
+        }
+        if ($null -eq $prevPackApi) {
+            Remove-Item env:HEIMDALL_PACK_API_URL -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:HEIMDALL_PACK_API_URL = $prevPackApi
+        }
+        if ($null -eq $prevPackForce) {
+            Remove-Item env:HEIMDALL_PACK_FORCE_API_URL -ErrorAction SilentlyContinue
+        }
+        else {
+            $env:HEIMDALL_PACK_FORCE_API_URL = $prevPackForce
         }
     }
 
@@ -2704,17 +4904,42 @@ function Start-GuidedPack {
             Write-HeimdallLog "Could not determine built agent version — skipped auto-publish." -Level WARN
         }
 
+        $refreshResult = Invoke-ClientPackRefreshOnApi
+        if ($refreshResult.Ok -and $refreshResult.DeployUnlocked) {
+            $publishNote += "`r`n`r`nAPI Deploy unlocked from this pack (same folder: dist\Heimdall-Client) — no need to Pack again on Client Version unless source changes."
+        }
+        elseif ($refreshResult.Ok) {
+            $publishNote += "`r`n`r`nAPI still reports Deploy locked ($($refreshResult.Status)): $($refreshResult.Message)`r`nUsually source changed after the pack, or fingerprints mismatch — Pack from Client Version only if you need a rebuild."
+        }
+        elseif ($refreshResult.Error -and $refreshResult.Error -ne "No API URL known") {
+            $publishNote += "`r`n`r`nCould not refresh API pack status ($($refreshResult.Error)). Open Client Version and use Pack only if Deploy stays locked."
+        }
+
         $installNow = [System.Windows.Forms.DialogResult]::No
+        $bakeNote = ""
+        $packApiFile = Join-Path $out "pack-api.json"
+        if (Test-Path -LiteralPath $packApiFile) {
+            try {
+                $meta = Get-Content -LiteralPath $packApiFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                $bakeNote = "`r`n`r`nPack API URL: $($meta.apiBaseUrl) (forceOnUpdate=$($meta.forceOnUpdate))"
+            }
+            catch {
+                $bakeNote = "`r`n`r`nPack includes pack-api.json (baked API URL)."
+            }
+        }
+        else {
+            $bakeNote = "`r`n`r`nNo API URL baked — updates preserve each agent's existing ApiBaseUrl."
+        }
         if ($OfferInstallAfter) {
             $installNow = [System.Windows.Forms.MessageBox]::Show(
-                "Client pack ready.`r`n`r`n$out`r`n`r`nCopy that ONE folder to other PCs, then run Install.lnk there.$publishNote`r`n`r`nInstall the agent on THIS PC now?",
+                "Client pack ready.`r`n`r`n$out$bakeNote`r`n`r`nCopy that ONE folder to other PCs, then run Install.lnk there.$publishNote`r`n`r`nInstall the agent on THIS PC now?",
                 "Client pack ready",
                 [System.Windows.Forms.MessageBoxButtons]::YesNo,
                 [System.Windows.Forms.MessageBoxIcon]::Question)
         }
         else {
             [System.Windows.Forms.MessageBox]::Show(
-                "Client pack ready.`r`n`r`n$out`r`n`r`nCopy that ONE folder to other PCs, then double-click Install.lnk.$publishNote`r`n`r`nLog: $($script:LogPath)",
+                "Client pack ready.`r`n`r`n$out$bakeNote`r`n`r`nCopy that ONE folder to other PCs, then double-click Install.lnk.$publishNote`r`n`r`nLog: $($script:LogPath)",
                 "Client pack ready", "OK", "Information") | Out-Null
         }
         Start-Process explorer.exe $out
@@ -2891,6 +5116,17 @@ function Start-GuidedCollectorInstall {
         Write-HeimdallLog "Tip: Install.cmd in pack folder runs the guided Install-Client wizard." -Level INFO
     }
 
+    $enableHeal = $false
+    $healAsk = [System.Windows.Forms.MessageBox]::Show(
+        "Optional add-on: Self-heal watchdog (HeimdallAgentHeal)?`r`n`r`nRuns as SYSTEM every 15 minutes; restores last-known-good if an install crashes. Only replaces the agent when CPU and GPU are both under 20% (or immediately if the service is missing).`r`n`r`nDefault is No. Leaving No does not remove an existing heal task.",
+        "Self-heal watchdog add-on",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($healAsk -eq [System.Windows.Forms.DialogResult]::Yes) {
+        $enableHeal = $true
+    }
+    Write-HeimdallLog "EnableHealWatchdog=$enableHeal" -Level INFO
+
     Write-HeimdallLog "Starting installer: $installer" -Level STEP
     Write-HeimdallLog "Pack folder: $packDir" -Level INFO
     Write-HeimdallLog "Payload: $payload" -Level INFO
@@ -2904,6 +5140,7 @@ function Start-GuidedCollectorInstall {
         -MachineGroup $inputs.MachineGroup `
         -PayloadPath $payload `
         -AlreadyElevated:(Test-IsAdministrator) `
+        -EnableHealWatchdog:$enableHeal `
         -PumpUi { [System.Windows.Forms.Application]::DoEvents() } `
         -Log { param($m, $l) Write-HeimdallLog $m -Level $l }
 
@@ -3072,7 +5309,8 @@ Prepare in advance:
 
 Where things live after pack:
 - Build PC: dist\Heimdall-Client\  (or zip dist\heimdall-client.zip)
-- After push: \\HOST\C$\Temp\Heimdall-Client\
+- After push: \\HOST\C$\Temp\Heimdall-Client-v{version}\
+- After Deposit via API: C:\Temp\Heimdall-Client-v{version}-{yyyyMMdd-HHmmss}\
 
 '@
         },
@@ -3108,7 +5346,19 @@ Preferred (from this Setup window):
 1. Click Operations → Setup → Push client pack to PC(s)...
 2. Type the target hostname or IP (C$ required).
 3. Click Push.
-4. Setup copies to \\HOST\C$\Temp\Heimdall-Client and opens that folder in Explorer.
+4. Setup copies to \\HOST\C$\Temp\Heimdall-Client-v{version} (from VERSION.json productVersion) and opens that folder in Explorer.
+
+Optional — archive zip on a file share (full repo / build PC):
+
+1. Setup → Push pack zip to network share...
+2. Default folder \\global\australasia\bne\programs\installfiles\Heimdall (editable; remembered in %LOCALAPPDATA%\Heimdall\pack-zip-share.json SharePath after successful use so other offices can change it).
+3. Copies Heimdall-Client-v{version}.zip only — never overwrites; if that version zip already exists, copy is skipped.
+
+Or (agent already enrolled, pack Ready on API):
+
+1. Click Operations → Setup → Deposit pack via API...
+2. Select hosts (same picker as Push).
+3. API queues DepositClientPack; each agent downloads the pack to C:\Temp\Heimdall-Client-v{version}-{yyyyMMdd-HHmmss} for manual Install.lnk (does not replace HeimdallAgent; no SMB).
 
 Manual alternative:
 - Copy the whole dist\Heimdall-Client\ folder (or unzip heimdall-client.zip) to the target PC.
@@ -3127,7 +5377,7 @@ If C$ is unreachable: check hostname, admin rights, SMB port 445, firewall admin
             Detail = @'
 On the target PC (local Administrator):
 
-1. Open C:\Temp\Heimdall-Client\ (after push) or your copied pack folder.
+1. Open C:\Temp\Heimdall-Client-v{version}\ (after push), C:\Temp\Heimdall-Client-v{version}-{timestamp}\ (after Deposit via API), or your copied pack folder.
 2. Double-click Install.lnk (helmet icon). Accept UAC if prompted.
 3. Wizard steps:
    - Prerequisites (payload present, admin)
@@ -3281,6 +5531,47 @@ function Show-GuideStepDetail {
     $script:UiGuideDetail.Text = $step.Detail.Trim() + "`r`n"
 }
 
+function Invoke-LaunchControlModeAction {
+    param([string]$ModeName)
+    switch ($ModeName) {
+        "InstallApi"        { Start-GuidedApiInstall }
+        "PackCollector"     { Start-GuidedPack -OfferInstallAfter }
+        "InstallCollector"  { Start-GuidedCollectorInstall }
+        "PushClientPack"    { Push-ClientPackToMachine }
+        "PushPackZip"      { Push-ClientPackZipToNetworkShare }
+        "DepositPack"       { Deposit-ClientPackViaApi }
+        "RedeployApi"       { Start-RedeployApi }
+        "Prerequisites"     {
+            $scenario = if ($script:IsPackedLayout) { "Collector" } else {
+                $choice = [System.Windows.Forms.MessageBox]::Show(
+                    "Yes = Agent install prerequisites`r`nNo = Create-pack / API prerequisites",
+                    "Which check?",
+                    [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
+                    [System.Windows.Forms.MessageBoxIcon]::Question)
+                if ($choice -eq [System.Windows.Forms.DialogResult]::Cancel) { return }
+                if ($choice -eq [System.Windows.Forms.DialogResult]::Yes) { "Collector" } else { "Pack" }
+            }
+            $r = Invoke-PrerequisiteCheck -Scenario $scenario
+            $text = if ($r.Ok) { "Prerequisites OK for $scenario." } else { "FAILED:`r`n- " + ($r.Issues -join "`r`n- ") }
+            if ($r.Notes.Count) { $text += "`r`n`r`nNotes:`r`n- " + ($r.Notes -join "`r`n- ") }
+            [System.Windows.Forms.MessageBox]::Show($text + "`r`n`r`nLog: $($script:LogPath)", "Prerequisites", "OK", $(if ($r.Ok) { "Information" } else { "Warning" })) | Out-Null
+        }
+        "ClientCheck"       { Start-ClientHealthCheck }
+        "OpenLogs"          { Open-LogsFolder }
+        "OpenRemoteLogs"    { Open-RemoteLogsFolder }
+        "BackupApiDatabase" { Backup-ApiDatabase }
+        "BackupApiConfig"   { Backup-ApiConfig }
+        "RemoveSeedDemos"  { Invoke-RemoveSeedDemoMachines }
+        "Diagnostics"       { Start-Diagnostics }
+        "MigrationInstallApi"    { Start-MigrationInstallApiGuide }
+        "MigrationRestoreData"   { Start-MigrationRestoreData }
+        "MigrationVerifyHealth"  { Start-MigrationVerifyHealth }
+        "MigrationRetargetAgents"{ Start-MigrationRetargetAgents }
+        "MigrationStopOldApi"    { Start-MigrationStopOldApi }
+        default             { throw "Unknown Mode: $ModeName" }
+    }
+}
+
 function Show-LaunchControl {
     Initialize-HeimdallLogging | Out-Null
 
@@ -3306,14 +5597,25 @@ function Show-LaunchControl {
     $sub.Left = 16
     $sub.Top = 42
     $sub.Width = 1050
-    $sub.Height = 22
+    $sub.Height = 18
+    $sub.Anchor = "Top, Left, Right"
     $form.Controls.Add($sub)
+
+    $apiSub = New-Object System.Windows.Forms.Label
+    $apiSub.Text = "API version…"
+    $apiSub.Left = 16
+    $apiSub.Top = 60
+    $apiSub.Width = 1050
+    $apiSub.Height = 18
+    $apiSub.Anchor = "Top, Left, Right"
+    $form.Controls.Add($apiSub)
+    $script:UiApiVersionLabel = $apiSub
 
     $tabs = New-Object System.Windows.Forms.TabControl
     $tabs.Left = 8
-    $tabs.Top = 64
+    $tabs.Top = 80
     $tabs.Width = 1070
-    $tabs.Height = 720
+    $tabs.Height = 704
     $tabs.Anchor = "Top, Bottom, Left, Right"
     $form.Controls.Add($tabs)
 
@@ -3381,6 +5683,8 @@ function Show-LaunchControl {
     }
     $btnAgent = New-ActionButton "Install agent on this PC" $true
     $btnPush = New-ActionButton "Push client pack to PC(s)..." $true
+    $btnPushZipShare = New-ActionButton "Push pack zip to network share..." (-not $script:IsPackedLayout)
+    $btnDepositApi = New-ActionButton "Deposit pack via API..." $true
 
     Add-SectionHeading "Republish"
     if (-not $script:IsPackedLayout) {
@@ -3410,12 +5714,45 @@ function Show-LaunchControl {
     $btnDash = New-ActionButton "Open dashboard..." $true
 
     Add-SectionHeading "Recovery"
-    $btnBackupDb = New-ActionButton "Backup API database..." $true
+    $btnBackupDb = New-ActionButton "Backup API database (your PC)..." $true
+    $btnBackupConfig = New-ActionButton "Backup API config (your PC)..." $true
     if (-not $script:IsPackedLayout) {
         $btnRemoveDemos = New-ActionButton "Remove seed/demo machines..." $true
     }
 
-    foreach ($btn in @($btnApi, $btnRedeployApi, $btnPack, $btnPush, $btnAgent, $btnClientCheck, $btnLogs, $btnRemoteLogs, $btnBackupDb, $btnRemoveDemos, $btnDiag, $btnDash, $btnPre)) {
+    Add-SectionHeading "Server migration"
+    $migIntro = New-Object System.Windows.Forms.Label
+    $migIntro.Text = "Steps 1–2, 4–7: RUN ON your PC. Step 3: RUN ON the NEW API PC. ENTER HOST = machine name/IP in each dialog."
+    $migIntro.Left = 0
+    $migIntro.Top = $script:LaunchControlBtnStackY
+    $migIntro.Width = [Math]::Max(200, $btnPanel.ClientSize.Width - 8)
+    $migIntro.Height = 36
+    $migIntro.ForeColor = [System.Drawing.Color]::DimGray
+    $migIntro.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+    $btnPanel.Controls.Add($migIntro)
+    $script:LaunchControlBtnStackY += 40
+
+    $btnMig1 = New-ActionButton "1 · Backup database (your PC)..." $true
+    $btnMig2 = New-ActionButton "2 · Backup config (your PC)..." $true
+    $btnMig3 = New-ActionButton "3 · Install API (NEW API PC)..." (-not $script:IsPackedLayout)
+    $btnMig4 = New-ActionButton "4 · Copy DB + secrets (your PC → NEW host)..." $true
+    $btnMig5 = New-ActionButton "5 · Verify health (your PC)..." $true
+    $btnMig6 = New-ActionButton "6 · Retarget agents (your PC)..." $true
+    $btnMig7 = New-ActionButton "7 · Stop old API (your PC → OLD host)..." $true
+
+    Add-LaunchControlToolTip -Control $btnBackupDb -Text "RUN ON: your PC. ENTER HOST: API machine to read. SAVE TO: folder you choose (default %LOCALAPPDATA%\Heimdall\backups\)."
+    Add-LaunchControlToolTip -Control $btnBackupConfig -Text "RUN ON: your PC. ENTER HOST: API machine to read. SAVE TO: folder you choose (default ...\backups\config\)."
+    Add-LaunchControlToolTip -Control $btnMig1 -Text "Migration step 1. RUN ON: your PC. ENTER HOST: OLD API hostname. SAVE TO: folder you choose. Copies heimdall.db over admin C$."
+    Add-LaunchControlToolTip -Control $btnMig2 -Text "Migration step 2. RUN ON: your PC. ENTER HOST: OLD API hostname. SAVE TO: folder you choose. Copies appsettings*.json from Program Files\Heimdall\Api."
+    if ($btnMig3) {
+        Add-LaunchControlToolTip -Control $btnMig3 -Text "Migration step 3. RUN ON: NEW API PC (RDP there first). No host dialog — installs HeimdallApi on this machine."
+    }
+    Add-LaunchControlToolTip -Control $btnMig4 -Text "Migration step 4. RUN ON: your PC. ENTER HOST: NEW API hostname. Copies DB + secrets into \\NEWHOST\C$\ProgramData\Heimdall\."
+    Add-LaunchControlToolTip -Control $btnMig5 -Text "Migration step 5. RUN ON: your PC. ENTER URL: http://NEWHOST:5080/api/health on the new server."
+    Add-LaunchControlToolTip -Control $btnMig6 -Text "Migration step 6. RUN ON: your PC (opens NEW API dashboard). Retarget agents to the new API base URL."
+    Add-LaunchControlToolTip -Control $btnMig7 -Text "Migration step 7. RUN ON: your PC. ENTER HOST: OLD API hostname. Stops HeimdallApi service on the old server."
+
+    foreach ($btn in @($btnApi, $btnRedeployApi, $btnPack, $btnPush, $btnPushZipShare, $btnDepositApi, $btnAgent, $btnClientCheck, $btnLogs, $btnRemoteLogs, $btnBackupDb, $btnBackupConfig, $btnRemoveDemos, $btnDiag, $btnDash, $btnPre, $btnMig1, $btnMig2, $btnMig3, $btnMig4, $btnMig5, $btnMig6, $btnMig7)) {
         if ($btn) { Register-LaunchControlActionButton -Button $btn }
     }
 
@@ -3651,7 +5988,7 @@ function Show-LaunchControl {
 
     $form.Add_Resize({
         $tabs.Width = $form.ClientSize.Width - 16
-        $tabs.Height = $form.ClientSize.Height - 100
+        $tabs.Height = $form.ClientSize.Height - 116
         $rightWidth = $tabOps.ClientSize.Width - 336
         $steps.Width = [Math]::Max(200, $rightWidth)
         $logBox.Width = [Math]::Max(200, $rightWidth)
@@ -3664,10 +6001,31 @@ function Show-LaunchControl {
     })
 
     Write-HeimdallLog "Setup UI ready. PackedLayout=$($script:IsPackedLayout) Admin=$(Test-IsAdministrator)" -Level OK
+    $localClientInfo = Write-LocalClientVersionToConsole
+    if ($localClientInfo.Installed -and $localClientInfo.ProductVersion) {
+        $builtShort = if ($localClientInfo.BuildDateTime) {
+            $localClientInfo.BuildDateTime.ToString("yyyy-MM-dd HH:mm")
+        } else { "?" }
+        $sub.Text = "Local client v$($localClientInfo.ProductVersion) · built $builtShort  |  Left = actions. Right = logs. Full path: %ProgramData%\Heimdall\logs\"
+    }
+    elseif (-not $localClientInfo.Installed) {
+        $sub.Text = "Local client not installed  |  Left = actions. Logs: %ProgramData%\Heimdall\logs\"
+    }
+    $apiInfo = Write-ApiVersionToConsole
+    $apiSub.Text = $apiInfo.Text
     Update-HeimdallServiceStatusUi
     $form.Add_Shown({
         Update-HeimdallServiceStatusUi
         Update-LaunchControlLeftColumnLayout
+        try {
+            $probed = Write-ApiVersionToConsole -ProbeHealth
+            if ($script:UiApiVersionLabel -and -not $script:UiApiVersionLabel.IsDisposed) {
+                $script:UiApiVersionLabel.Text = $probed.Text
+            }
+        }
+        catch {
+            Write-HeimdallLog "API version probe failed: $($_.Exception.Message)" -Level WARN
+        }
     })
     Show-GuideBranch -Branch Client
     if ($script:IsPackedLayout) {
@@ -3691,13 +6049,25 @@ function Show-LaunchControl {
     if ($btnRedeployApi) { $btnRedeployApi.Add_Click({ Invoke-LaunchControlAction { Start-RedeployApi } }) }
     if ($btnPack) { $btnPack.Add_Click({ Invoke-LaunchControlAction { Start-GuidedPack -OfferInstallAfter } }) }
     $btnPush.Add_Click({ Invoke-LaunchControlAction { Push-ClientPackToMachine } })
+    if ($btnPushZipShare) {
+        $btnPushZipShare.Add_Click({ Invoke-LaunchControlAction { Push-ClientPackZipToNetworkShare } })
+    }
+    $btnDepositApi.Add_Click({ Invoke-LaunchControlAction { Deposit-ClientPackViaApi } })
     $btnAgent.Add_Click({ Invoke-LaunchControlAction { Start-GuidedCollectorInstall } })
     $btnClientCheck.Add_Click({ Invoke-LaunchControlAction { Start-ClientHealthCheck } })
     $btnLogs.Add_Click({ Open-LogsFolder })
     $btnRemoteLogs.Add_Click({ Open-RemoteLogsFolder })
     $btnBackupDb.Add_Click({ Invoke-LaunchControlAction { Backup-ApiDatabase } })
+    $btnBackupConfig.Add_Click({ Invoke-LaunchControlAction { Backup-ApiConfig } })
     if ($btnRemoveDemos) { $btnRemoveDemos.Add_Click({ Invoke-LaunchControlAction { Invoke-RemoveSeedDemoMachines } }) }
     if ($btnDiag) { $btnDiag.Add_Click({ Invoke-LaunchControlAction { Start-Diagnostics } }) }
+    $btnMig1.Add_Click({ Invoke-LaunchControlAction { Backup-ApiDatabase } })
+    $btnMig2.Add_Click({ Invoke-LaunchControlAction { Backup-ApiConfig } })
+    if ($btnMig3) { $btnMig3.Add_Click({ Invoke-LaunchControlAction { Start-MigrationInstallApiGuide } }) }
+    $btnMig4.Add_Click({ Invoke-LaunchControlAction { Start-MigrationRestoreData } })
+    $btnMig5.Add_Click({ Invoke-LaunchControlAction { Start-MigrationVerifyHealth } })
+    $btnMig6.Add_Click({ Invoke-LaunchControlAction { Start-MigrationRetargetAgents } })
+    $btnMig7.Add_Click({ Invoke-LaunchControlAction { Start-MigrationStopOldApi } })
     $btnDash.Add_Click({
         $u = Show-InputForm -Title "Open dashboard" -Prompt "API base URL" -Fields ([ordered]@{ ApiUrl = "http://localhost:5080" }) -AcceptLabel "Open"
         if ($u -and $u.ApiUrl) { Start-Process $u.ApiUrl.TrimEnd("/") }
@@ -3720,18 +6090,9 @@ function Show-LaunchControl {
         }
     })
 
-    # Direct mode shortcuts
-    switch ($Mode) {
-        "InstallApi"       { $form.Add_Shown({ Start-GuidedApiInstall }) }
-        "PackCollector"    { $form.Add_Shown({ Start-GuidedPack -OfferInstallAfter }) }
-        "InstallCollector" { $form.Add_Shown({ Start-GuidedCollectorInstall }) }
-        "PushClientPack"   { $form.Add_Shown({ Push-ClientPackToMachine }) }
-        "ClientCheck"      { $form.Add_Shown({ Start-ClientHealthCheck }) }
-        "OpenLogs"         { $form.Add_Shown({ Open-LogsFolder }) }
-        "OpenRemoteLogs"   { $form.Add_Shown({ Open-RemoteLogsFolder }) }
-        "BackupApiDatabase" { $form.Add_Shown({ Backup-ApiDatabase }) }
-        "RemoveSeedDemos"  { $form.Add_Shown({ Invoke-RemoveSeedDemoMachines }) }
-        "Diagnostics"      { $form.Add_Shown({ Start-Diagnostics }) }
+    # Direct mode shortcuts when opened as full Setup UI
+    if ($Mode -ne "Menu") {
+        $form.Add_Shown({ Invoke-LaunchControlModeAction -ModeName $Mode })
     }
 
     Update-LaunchControlLeftColumnLayout
@@ -3741,6 +6102,13 @@ function Show-LaunchControl {
 }
 
 try {
+    if ($ActionOnly -and $Mode -ne "Menu") {
+        Initialize-HeimdallLogging | Out-Null
+        Write-HeimdallLog "ActionOnly mode: $Mode (no full Setup shell)" -Level STEP
+        Invoke-LaunchControlModeAction -ModeName $Mode
+        Write-HeimdallLog "ActionOnly finished: $Mode" -Level OK
+        exit 0
+    }
     Show-LaunchControl
 }
 catch {

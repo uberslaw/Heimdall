@@ -9,6 +9,7 @@
         "live" => "Live",
         "sessions" => "Sessions",
         "online" => "Online status",
+        "storage" => "Storage",
         "clients" => "Client version",
         "cost" => "Cost",
         "stats" => "Stats",
@@ -20,11 +21,13 @@
         "live" => "fleet-live",
         "sessions" => "sessions",
         "online" => "remote-machines",
+        "storage" => "storage",
         "clients" => "client-version",
         "cost" => "cost",
         "stats" => "stats",
         _ => "fleet"
     };
+    ViewData["HelpFragment"] = helpFragment;
 }
 
 <div class="hd-fleet-header mb-3">
@@ -43,6 +46,7 @@
                 "live" => "Live",
                 "sessions" => "Sessions",
                 "online" => "Online status",
+                "storage" => "Storage",
                 "clients" => "Client version",
                 "cost" => "Cost",
                 "stats" => "Stats",
@@ -51,6 +55,7 @@
             <li class="nav-item" role="presentation">
                 <a class="nav-link @(isActive ? "active" : null)"
                    href="/Fleet?tab=@t.Key"
+                   title="@FleetModel.TabTooltip(t.Key)"
                    data-hd-ops-tab="@t.Key"
                    data-hd-ops-src="@FleetModel.PartialUrl(t.Key, ViewContext.HttpContext.Request)"
                    data-hd-fleet-title="@tabTitle"
@@ -59,6 +64,7 @@
                        "live" => "fleet-live",
                        "sessions" => "sessions",
                        "online" => "remote-machines",
+                       "storage" => "storage",
                        "clients" => "client-version",
                        "cost" => "cost",
                        "stats" => "stats",
@@ -70,17 +76,9 @@
         }
         </ul>
     </div>
-    <a class="btn btn-ghost btn-sm hd-fleet-help" asp-page="/Help" asp-fragment="@helpFragment" data-hd-fleet-help-link>Help</a>
 </div>
 
-@if (TempData["Message"] is string msg)
-{
-    <div class="alert alert-success">@msg</div>
-}
-@if (TempData["Error"] is string err)
-{
-    <div class="alert alert-danger">@err</div>
-}
+<partial name="_Toasts" />
 
 <div class="hd-ops-pane" id="hd-ops-pane" data-hd-ops-active="@active" data-hd-ops-base="/Fleet" aria-live="polite">
     <div class="hd-ops-loading text-secondary py-4" data-hd-ops-loading>Loading…</div>
@@ -92,7 +90,7 @@
     <script>
     (() => {
       const titleEl = document.querySelector('[data-hd-fleet-title]');
-      const helpLink = document.querySelector('[data-hd-fleet-help-link]');
+      const helpLink = document.querySelector('[data-hd-global-help]');
       document.querySelectorAll('[data-hd-ops-tab]').forEach((a) => {
         a.addEventListener('click', () => {
           const t = a.getAttribute('data-hd-fleet-title');

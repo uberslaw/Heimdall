@@ -6,6 +6,15 @@ Lightweight workstation usage tracker for justifying remote / modelling machine 
 
 **POC goal:** clearer session + app utilisation than CADFX, with server-side config and minimal agent overhead.
 
+## Documentation
+
+| Doc | Use |
+|-----|-----|
+| [HANDOVER.md](HANDOVER.md) | Agent handoff — start here on a new machine |
+| [INSTALL.md](INSTALL.md) | Server + client install and troubleshoot |
+| [docs/CLIENT.md](docs/CLIENT.md) | How the Windows agent works |
+| Dashboard **Admin → Help** | Page-by-page operator guide |
+
 ## What it tracks
 
 - Local vs RDP logons
@@ -35,7 +44,7 @@ Same UI: `scripts\Heimdall-LaunchControl.lnk`. After pull, run `scripts\New-Heim
 
 Options: Install API → Create client pack → Push to PC → Install agent. Right-side Steps: Client (default) / Server.
 
-**POC auth is API key only** — no Entra yet.
+**POC auth:** agent API key (`X-Heimdall-Key`). No site-wide Entra SSO for the admin dashboard yet (trusted LAN). Optional **Entra Graph** sync for Teams membership — see **Admin → Auth** and [INSTALL.md](INSTALL.md).
 
 ```text
 # Build PC: create one folder, then copy it to clients
@@ -108,10 +117,10 @@ Dashboard → **Fleet** (`/Fleet`; legacy `/Ops` redirects here): tabbed estate 
 | Tab | Purpose |
 |-----|---------|
 | **All computers** | Team-grouped machine list; status; util period; click metrics for process/person/day drill-down |
-| **Live** | Estate-wide live gauges from always-on ~30s fleet samples |
+| **Live** | Estate-wide live gauges from always-on ~30s fleet samples (every known Machine) |
 | **Sessions** | Local vs RDP sessions |
 | **Online status** | RDP/RDS health, ping, Connect `.rdp`, Restart RDS |
-| **Client version** | Agent version vs published pack |
+| **Client version** | Agent version vs published pack (silent deploy) |
 | **Cost** / **Stats** | Hardware cost and scoped analytics |
 
 ### Flood
@@ -121,18 +130,18 @@ Dashboard → **Flood** (gated: AdminEmails ∪ FloodTeamEmails): hub for TUFLOW
 | Tab / link | Purpose |
 |------------|---------|
 | **Live / Historical / Enrollment** | Flood-allowlist machines; historical analytics; enroll hosts for TUFLOW Runs / Sims |
-| **Fleet Sims** | Sim progress |
-| **TUFLOW Runs** | Queue start / graceful stop (separate Flood nav link) |
+| **Fleet Sims** | Sim progress (`/FleetSimProgress`) |
+| **TUFLOW Runs** | Queue start / graceful stop on enrolled hosts (separate Flood nav link) |
 
-`FleetDashboardMachines` is the **Flood/TUFLOW allowlist only**. Always-on **30s** fleet sampling runs for **every known Machine** (not enrollment-gated). Distinct from backlog **Flight Recorder**.
+`FleetDashboardMachines` is the **Flood/TUFLOW allowlist only**. Always-on **30s** fleet sampling runs for **every known Machine** (not enrollment-gated). Distinct from backlog **Flight Recorder**. See **[docs/CLIENT.md](docs/CLIENT.md)** for agent behaviour.
 
 ### Staff Access
 
-Restricted live metrics for staff in a Remote Access Group (optional Windows Negotiate — see [INSTALL.md](INSTALL.md)). Admin → **Remote Access Groups** maps staff email ↔ machines. Admin → **Theme** / **Database mode** (Live vs Sandbox).
+Public team RDP pool + bookings, plus restricted live metrics for staff in a Remote Access Group (optional Windows Negotiate — see [INSTALL.md](INSTALL.md)). Admin → **Remote Access Groups** maps staff email ↔ machines. Admin → **Theme** / **Database mode** (Live vs Sandbox). Fleet → **Client version** is pack/deploy.
 
 ### Teams
 
-Dashboard → **Applications → Teams** (also under Admin → Configuration): list-first teams hub — people, machines, track/ignore app lists, machine overrides. CSV import and purposeful Add/Edit forms (no dense inline create card).
+Dashboard → **Applications → Teams**: list-first teams hub — people, machines, track/ignore app lists, machine overrides, and purposeful Add/Edit forms (no dense inline create card). Maintain business units / teams (optional parent hierarchy + code) and map people by Windows username (optional domain, display name, email). Primary paths: **CSV / manual** (Admin → Auth, on by default), and optional **Entra Graph** group sync when enabled and consented.
 
 **CSV columns** (header required):
 
@@ -159,7 +168,8 @@ scripts/             Local-admin installers
 
 ## POC limits
 
-- No Entra/AD auth on the **admin** dashboard yet (trusted LAN). Staff Access can use Windows Negotiate separately.
+- No Entra/AD **login** on the admin dashboard yet (trusted LAN). Staff Access can use Windows Negotiate separately.
+- **Teams membership** can optionally sync from Entra Graph (app-only; DPAPI secret on API host; toggles under Admin → Auth). Manual/CSV remains the backup until Graph admin consent is granted. Site-wide SSO is still later.
 - Process→user via session id (best-effort)
 - Per-process `ProcessRun` GPU/disk peaks are often still empty (Stats ranking columns). **Always-on ~30s fleet samples** (every known Machine) feed Fleet Computers util columns, Fleet → Live, and Flood analytics; samples also store **top processes** for metric drill-down (needs a current agent pack). Staff Access has separate viewer-triggered live sampling. Thresholds in Config still apply via `/api/config/{hostname}`.
 - SQLite for POC; SQL Server later if needed

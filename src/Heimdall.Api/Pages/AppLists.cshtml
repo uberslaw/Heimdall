@@ -4,87 +4,67 @@
 @using Heimdall.Api.Services
 @using Heimdall.Shared.Contracts
 @{
-    ViewData["Title"] = "App lists";
+    ViewData["Title"] = "Application Lists and Tracking";
+    ViewData["HelpFragment"] = "app-lists";
+    var isPartial = OpsPartial.IsPartial(ViewContext.HttpContext.Request);
+    if (isPartial)
+        Layout = null;
+    var active = Model.ActiveTabKey;
+    var renderBody = isPartial
+        || string.Equals(ViewContext.HttpContext.Request.Method, "POST", StringComparison.OrdinalIgnoreCase)
+        || Model.EditId is int;
 }
 
-<div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-2">
-    <div>
-        <h1 class="hd-title mb-1">App lists</h1>
-        <p class="hd-sub mb-0">Named process schemas · apply anywhere · analyze machines · approve before tracking</p>
+@if (!isPartial)
+{
+<div class="hd-fleet-header mb-3">
+    <div class="hd-fleet-header-main">
+        <h1 class="hd-title hd-fleet-title mb-0">
+            <span class="hd-fleet-title-fleet">Application Lists and Tracking</span>
+        </h1>
+        <ul class="nav nav-tabs hd-ops-tabs mb-0" id="hd-ops-tabs" role="tablist">
+            @foreach (var t in AppListsModel.Tabs)
+            {
+                var isActive = t.Key == active;
+                var src = t.Key == "analyze" && !string.IsNullOrWhiteSpace(Model.FocusHostname)
+                    ? $"/AppLists?tab={t.Key}&host={Uri.EscapeDataString(Model.FocusHostname)}&partial=1"
+                    : $"/AppLists?tab={t.Key}&partial=1";
+                <li class="nav-item" role="presentation">
+                    <a class="nav-link @(isActive ? "active" : null)"
+                       href="/AppLists?tab=@t.Key"
+                       data-hd-ops-tab="@t.Key"
+                       data-hd-ops-src="@src"
+                       role="tab"
+                       aria-selected="@(isActive ? "true" : "false")">@t.Label</a>
+                </li>
+            }
+        </ul>
+        <p class="hd-sub mb-0 mt-2">Curated software lists and per-PC analyze. Classification is Discovery; usage totals are Application Usage.</p>
     </div>
-    <div class="d-flex gap-2">
-        <a class="hd-btn hd-btn-black" asp-page="/Discovery" title="Classify processes and review suggestions">Discovery &amp; Classification</a>
-        <a class="hd-btn hd-btn-black" asp-page="/TrackSoftware">Track Software</a>
-        <a class="hd-btn hd-btn-black" asp-page="/Apps">Application Usage</a>
-        <a class="hd-btn hd-btn-black" asp-page="/AppListChangelog">View Changelog</a>
-        <a class="hd-btn hd-btn-black" asp-page="/Help" asp-fragment="app-lists" title="How App lists works">Help</a>
+    <div class="d-flex gap-2 align-items-center flex-wrap">
+        <a class="hd-btn hd-btn-silver hd-btn-sm" asp-page="/AppListChangelog">Changelog</a>
     </div>
 </div>
 
-<div id="hd-toast-region" class="hd-toast-region">
-    @if (TempData["Message"] is string msg)
-    {
-        <div class="hd-toast hd-toast-success" role="status" data-autodismiss="5000">
-            <span>@msg</span>
-            <button type="button" class="hd-toast-close" aria-label="Dismiss">&times;</button>
-        </div>
-    }
-    @if (TempData["Error"] is string err)
-    {
-        <div class="hd-toast hd-toast-error" role="alert" data-autodismiss="5000">
-            <span>@err</span>
-            <button type="button" class="hd-toast-close" aria-label="Dismiss">&times;</button>
-        </div>
-    }
+<partial name="_Toasts" />
+
+@if (!renderBody)
+{
+<div class="hd-ops-pane" id="hd-ops-pane" data-hd-ops-active="@active" data-hd-ops-base="/AppLists" aria-live="polite">
+    <div class="hd-ops-loading text-secondary py-4" data-hd-ops-loading>Loading…</div>
+    <div class="hd-ops-body" data-hd-ops-body hidden></div>
 </div>
-
-
-<details class="hd-panel mb-4 hd-collapsible" data-key="create-list">
-            <summary class="h5 mb-3">@(Model.EditId is null ? "Create app list" : $"Edit list #{Model.EditId}")</summary>
-            <form method="post" asp-page-handler="SaveList">
-                <input type="hidden" asp-for="EditId" />
-                <div class="mb-3">
-                    <label class="form-label">Name</label>
-                    @if (Model.EditingIsSystem)
-                    {
-                        <input class="form-control" asp-for="ListName" readonly />
-                        <div class="form-text">System list name is locked. Entries, team, and notes remain editable. Entries re-sync from classifications on page load.</div>
-                    }
-                    else
-                    {
-                        <input class="form-control" asp-for="ListName" required placeholder="e.g. Structural – APAC" />
-                    }
-                </div>
-                <div class="mb-3">
-                    <label class="form-label">Team (optional)</label>
-                    <select class="form-select" asp-for="TeamId">
-                        <option value="">— none —</option>
-                        @foreach (var t in Model.Teams)
-                        {
-                            <option value="@t.Id">@t.Name</option>
-                        }
-                    </select>
-                    <div class="form-text">Primary team label only. To track or ignore a list on one or more teams, use <a asp-page="/Teams">Teams → App lists by team</a>.</div>
-                </div>
-                <div class="mb-3">
-                    <label class="form-label">Notes</label>
-                    <input class="form-control" asp-for="Notes" />
-                </div>
-                <div class="mb-3">
-                    <label class="form-label">Processes (one per line; optional <code>DisplayName,ProcessName</code>)</label>
-                    <textarea class="form-control font-monospace" asp-for="ProcessesText" rows="8" placeholder="Revit&#10;acad&#10;Speckle Connector,Speckle"></textarea>
-                </div>
-                <div class="d-flex flex-wrap gap-2">
-                    <button type="submit" class="hd-btn hd-btn-silver">@(Model.EditId is null ? "Create List" : "Save List")</button>
-                    @if (Model.EditId is not null)
-                    {
-                        <a class="hd-btn hd-btn-rose" asp-page="/AppLists">Cancel</a>
-                    }
-                </div>
-            </form>
-        </details>
-
-<details class="hd-panel mb-4 hd-collapsible" data-key="existing-lists">
+}
+}
+@if (renderBody)
+{
+if (active == "create")
+{
+    <partial name="_AppListsCreate" model="Model" />
+}
+else if (active == "lists")
+{
+<details class="hd-panel mb-4 hd-collapsible" data-key="existing-lists" open>
             <summary class="h5 mb-3">Existing lists <span class="text-secondary small">(@Model.Lists.Count)</span></summary>
             @if (Model.Lists.Count == 0)
             {
@@ -173,8 +153,8 @@
             }
         </details>
 
-<details class="hd-panel mb-4 hd-collapsible" data-key="apply-scope">
-            <summary class="h5 mb-3">Apply list to scope</summary>
+<details class="hd-panel mb-4 hd-collapsible" data-key="apply-scope" open>
+            <summary class="h5 mb-3">Track Software</summary>
             <form method="post" asp-page-handler="Apply" id="apply-form">
                 <div class="mb-3">
                     <label class="form-label">App list</label>
@@ -200,13 +180,17 @@
             </form>
         </details>
 
+}
+else if (active == "analyze")
+{
+
 <details class="hd-panel mb-4 hd-collapsible" data-key="machine-focus" id="machine-focus" open="@(Model.Lookup is not null)">
             <summary class="h5 mb-3">Machine lookup &amp; analysis</summary>
             <form method="post" class="row g-2 align-items-end mb-3" id="machine-lookup-form">
                 <div class="col-md-8">
                     <label class="form-label">Machine</label>
                     <select class="form-select font-monospace hd-machine-lookup-select" asp-for="LookupHostname" required
-                            onchange="if(this.value){ window.location.href = '@Url.Page("/AppLists")?host=' + encodeURIComponent(this.value) + '#machine-focus'; }">
+                            onchange="if(this.value){ window.location.href = '@Url.Page("/AppLists")?tab=analyze&host=' + encodeURIComponent(this.value); }">
                         <option value="">— hostname · friendly name · IP —</option>
                         @foreach (var m in Model.AllMachines)
                         {
@@ -246,7 +230,7 @@
                 <h3 class="h6">Active app lists</h3>
                 @if (Model.Lookup.ActiveLists.Count == 0)
                 {
-                    <p class="text-secondary small">No app lists assigned to this host yet. Pre-approval tracking still uses Config / known defaults.</p>
+                    <p class="text-secondary small">No app lists assigned to this host yet. Tracking uses App lists applied to this machine (or its team/region/office).</p>
                 }
                 else
                 {
@@ -487,6 +471,10 @@
                                         @if (!string.Equals(row.DisplayName, row.ProcessName, StringComparison.OrdinalIgnoreCase))
                                         {
                                             <span class="text-secondary small">@row.DisplayName</span>
+                                        }
+                                        @if (!string.IsNullOrWhiteSpace(row.ProgramDisplay))
+                                        {
+                                            <div class="hd-meta-line text-secondary">Program: @row.ProgramDisplay</div>
                                         }
                                         @if (!string.IsNullOrWhiteSpace(row.ExecutablePath))
                                         {
@@ -738,8 +726,8 @@
         </details>
     </div>
 </div>
+}
 
-@section Scripts {
 <script src="~/js/machine-tree.js" asp-append-version="true"></script>
 <script src="~/js/hd-table.js" asp-append-version="true"></script>
 <script>
@@ -869,3 +857,11 @@
 })();
 </script>
 }
+
+@section Scripts {
+    @if (!renderBody)
+    {
+        <script src="~/js/ops-tabs.js" asp-append-version="true"></script>
+    }
+}
+

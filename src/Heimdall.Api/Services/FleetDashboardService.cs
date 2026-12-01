@@ -1,4 +1,5 @@
 using Heimdall.Api.Data;
+using Heimdall.Shared;
 using Heimdall.Shared.Contracts;
 using Microsoft.EntityFrameworkCore;
 
@@ -9,7 +10,11 @@ namespace Heimdall.Api.Services;
 /// and derived analytics (runtime / GPU·CPU·RAM hours / disk·network GB) over FleetMetricSnapshot rows.
 /// Sampling is always-on for every known Machine; FleetDashboardMachines gates TUFLOW / Flood sims only.
 /// </summary>
-public class FleetDashboardService(HeimdallDbContext db)
+public class FleetDashboardService(
+    HeimdallDbContext db,
+    TuflowBehaviourService tuflowBehaviour,
+    CodeMeterLicenseHub codeMeterHub,
+    ILogger<FleetDashboardService> logger)
 {
     /// <summary>Default nominal sample interval used when bridging consecutive snapshots.</summary>
     public static readonly TimeSpan SampleInterval = TimeSpan.FromSeconds(30);
@@ -163,21 +168,49 @@ public class FleetDashboardService(HeimdallDbContext db)
             return false;
 
         // Prefer process-specific util for Active/Idle; fall back to system gauges for older agents.
+        var gpuPercent = SanitizeGpuPercent(dto.GpuPercent);
+        var processGpuPercent = SanitizeGpuPercent(dto.ProcessGpuPercent);
         var isActive = FleetActiveThresholds.ComputeIsActive(
             dto.TuflowRunning,
             dto.ProcessCpuPercent ?? dto.CpuPercent,
-            dto.ProcessGpuPercent ?? dto.GpuPercent,
+            processGpuPercent ?? gpuPercent,
             dto.ProcessDiskReadMBps ?? dto.DiskReadMBps,
             dto.ProcessDiskWriteMBps ?? dto.DiskWriteMBps);
 
+        var sampledAt = dto.SampledAtUtc == default ? DateTimeOffset.UtcNow : dto.SampledAtUtc;
+        // Fleet util is also agent contact (~30s). Bump LastSeenUtc so Live hostname halo stays in
+        // sync with User/metrics when /api/ingest is failing or delayed.
+        if (sampledAt >= machine.LastSeenUtc)
+            machine.LastSeenUtc = sampledAt;
+
+        // Phase 2: Flood enrolled TuflowRunning flip → nudge CodeMeter poll (counts still from CodeMeter).
+        var enrolled = await db.FleetDashboardMachines.AsNoTracking()
+            .AnyAsync(e => e.MachineId == machine.Id, ct);
+        if (enrolled)
+        {
+            // SQLite cannot ORDER BY DateTimeOffset — use Id (insert order) for "latest".
+            var prevRunning = await db.FleetMetricSnapshots.AsNoTracking()
+                .Where(s => s.MachineId == machine.Id)
+                .OrderByDescending(s => s.Id)
+                .Select(s => (bool?)s.TuflowRunning)
+                .FirstOrDefaultAsync(ct);
+            if (prevRunning is not null && prevRunning.Value != dto.TuflowRunning)
+            {
+                codeMeterHub.RequestPollSoon(
+                    dto.TuflowRunning
+                        ? $"tuflow-on:{machine.Hostname}"
+                        : $"tuflow-off:{machine.Hostname}");
+            }
+        }
+
         db.FleetMetricSnapshots.Add(new FleetMetricSnapshot
         {
-            SampledAtUtc = dto.SampledAtUtc == default ? DateTimeOffset.UtcNow : dto.SampledAtUtc,
+            SampledAtUtc = sampledAt,
             MachineId = machine.Id,
             Username = string.IsNullOrWhiteSpace(dto.Username) ? null : dto.Username.Trim(),
             TuflowRunning = dto.TuflowRunning,
             CpuPercent = dto.CpuPercent,
-            GpuPercent = dto.GpuPercent,
+            GpuPercent = gpuPercent,
             GpuMemoryUsedMb = dto.GpuMemoryUsedMb,
             RamUsedMb = dto.RamUsedMb,
             DiskReadMBps = dto.DiskReadMBps,
@@ -185,15 +218,31 @@ public class FleetDashboardService(HeimdallDbContext db)
             NetworkInMBps = dto.NetworkInMBps,
             NetworkOutMBps = dto.NetworkOutMBps,
             ProcessCpuPercent = dto.ProcessCpuPercent,
-            ProcessGpuPercent = dto.ProcessGpuPercent,
+            ProcessGpuPercent = processGpuPercent,
             ProcessDiskReadMBps = dto.ProcessDiskReadMBps,
             ProcessDiskWriteMBps = dto.ProcessDiskWriteMBps,
             IsActive = isActive,
+            TuflowInstanceCount = dto.TuflowInstanceCount,
+            ClaimedHpcSeats = dto.ClaimedHpcSeats,
+            ClaimedClassicSeats = dto.ClaimedClassicSeats,
+            TuflowClaimDetail = string.IsNullOrWhiteSpace(dto.TuflowClaimDetail) ? null : dto.TuflowClaimDetail.Trim(),
             TopCpuProcessesJson = SerializeTopProcesses(dto.TopCpuProcesses),
             TopGpuProcessesJson = SerializeTopProcesses(dto.TopGpuProcesses),
             TopDiskReadProcessesJson = SerializeTopProcesses(dto.TopDiskReadProcesses),
             TopDiskWriteProcessesJson = SerializeTopProcesses(dto.TopDiskWriteProcesses)
         });
+
+        // Behaviour analytics must not abort fleet snapshot persistence.
+        try
+        {
+            await tuflowBehaviour.ApplySnapshotAsync(machine, dto, ct);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex,
+                "TUFLOW behaviour ApplySnapshotAsync failed for machine {MachineId}; fleet snapshot still saved",
+                machine.Id);
+        }
         await db.SaveChangesAsync(ct);
         return true;
     }
@@ -222,39 +271,58 @@ public class FleetDashboardService(HeimdallDbContext db)
     /// </summary>
     public async Task<IReadOnlyList<LiveFleetRow>> GetLiveFleetAsync(bool enrolledOnly, CancellationToken ct)
     {
-        List<(int MachineId, string Hostname, string? LastIp, DateTimeOffset LastSeenUtc)> machines;
+        List<(int MachineId, string Hostname, string? FriendlyName, string? LastIp, DateTimeOffset LastSeenUtc, int? TeamId, string? TeamName)> machines;
         if (enrolledOnly)
         {
             var enrolled = await db.FleetDashboardMachines.AsNoTracking()
-                .Include(e => e.Machine)
+                .Include(e => e.Machine).ThenInclude(m => m.Team)
                 .ToListAsync(ct);
             if (enrolled.Count == 0)
                 return [];
             machines = enrolled
                 .OrderBy(e => e.Machine.Hostname)
-                .Select(e => (e.MachineId, e.Machine.Hostname, e.Machine.LastIp, e.Machine.LastSeenUtc))
+                .Select(e => (
+                    e.MachineId,
+                    e.Machine.Hostname,
+                    e.Machine.FriendlyName,
+                    e.Machine.LastIp,
+                    e.Machine.LastSeenUtc,
+                    e.Machine.TeamId,
+                    e.Machine.Team?.Name))
                 .ToList();
         }
         else
         {
             var all = await db.Machines.AsNoTracking()
+                .Include(m => m.Team)
                 .OrderBy(m => m.Hostname)
                 .ToListAsync(ct);
             if (all.Count == 0)
                 return [];
             machines = all
-                .Select(m => (m.Id, m.Hostname, m.LastIp, m.LastSeenUtc))
+                .Select(m => (m.Id, m.Hostname, m.FriendlyName, m.LastIp, m.LastSeenUtc, m.TeamId, m.Team?.Name))
                 .ToList();
         }
 
         var machineIds = machines.Select(m => m.MachineId).ToList();
-        var todayStart = DateTimeOffset.UtcNow.Date;
-        var todayStartOffset = new DateTimeOffset(todayStart, TimeSpan.Zero);
+        // "Today" columns use the API host's local calendar day (not UTC midnight).
+        var localNow = DateTimeOffset.Now;
+        var todayStartLocal = new DateTimeOffset(localNow.Year, localNow.Month, localNow.Day, 0, 0, 0, localNow.Offset);
+        var todayStartOffset = todayStartLocal.ToUniversalTime();
         var recentFrom = todayStartOffset.AddDays(-1);
 
         var recent = await LoadSnapshotsForMachinesAsync(machineIds, recentFrom, toUtc: null, ct);
 
         var byMachine = recent.GroupBy(s => s.MachineId).ToDictionary(g => g.Key, g => g.ToList());
+        var openSessions = machineIds.Count == 0
+            ? []
+            : await db.Sessions.AsNoTracking()
+                .Where(s => machineIds.Contains(s.MachineId) && s.State != SessionState.Ended)
+                .ToListAsync(ct);
+        var sessionsByMachine = openSessions
+            .GroupBy(s => s.MachineId)
+            .ToDictionary(g => g.Key, g => g.ToList());
+        var behaviourByMachine = await tuflowBehaviour.GetDisplayByMachineAsync(machineIds, ct);
         var rows = new List<LiveFleetRow>();
 
         foreach (var m in machines)
@@ -273,15 +341,32 @@ public class FleetDashboardService(HeimdallDbContext db)
                         ? FleetStatus.Active
                         : FleetStatus.Idle;
 
+            sessionsByMachine.TryGetValue(m.MachineId, out var open);
+            open ??= [];
+            behaviourByMachine.TryGetValue(m.MachineId, out var behaviour);
+            // Prefer behaviour-run / non-ops workload user over a transient ops.* interactive fixer.
+            var displayUser = ResolveLiveUsername(latest?.Username, behaviour?.Username, open, snaps);
+            SessionState? sessionState = null;
+            if (displayUser is not null)
+            {
+                sessionState = open
+                    .Where(s => UsersMatch(s.Username, s.Domain, displayUser))
+                    .OrderByDescending(s => s.State == SessionState.Active)
+                    .ThenByDescending(s => s.LastObservedUtc)
+                    .Select(s => (SessionState?)s.State)
+                    .FirstOrDefault();
+            }
+
             rows.Add(new LiveFleetRow(
                 m.MachineId,
                 m.Hostname,
+                string.IsNullOrWhiteSpace(m.FriendlyName) ? null : m.FriendlyName.Trim(),
                 m.LastIp,
-                latest?.Username,
+                displayUser,
                 latest?.TuflowRunning ?? false,
                 status,
                 latest?.CpuPercent,
-                latest?.GpuPercent,
+                SanitizeGpuPercent(latest?.GpuPercent),
                 latest?.GpuMemoryUsedMb,
                 latest?.RamUsedMb,
                 latest?.DiskReadMBps,
@@ -292,10 +377,83 @@ public class FleetDashboardService(HeimdallDbContext db)
                 todayAgg.ActiveRuntimeHours,
                 todayAgg.GpuHours,
                 latest?.SampledAtUtc,
-                m.LastSeenUtc));
+                m.LastSeenUtc,
+                m.TeamId,
+                m.TeamName,
+                sessionState,
+                behaviour?.DetectedStartUtc,
+                behaviour?.DetectedEndUtc,
+                behaviour?.State,
+                latest?.TuflowInstanceCount,
+                latest?.ClaimedHpcSeats,
+                latest?.ClaimedClassicSeats,
+                latest?.TuflowClaimDetail));
         }
 
         return rows;
+    }
+
+    /// <summary>
+    /// USER column: prefer the username associated with the TUFLOW behaviour run / non-ops session
+    /// that likely owns the work. Latest fleet snapshot username alone is wrong when an ops.*
+    /// account logs on locally to fix the box while a run continues. Tuflow process owner is not
+    /// collected by the agent yet — this is the best signal available server-side.
+    /// </summary>
+    private static string? ResolveLiveUsername(
+        string? latestSnapshotUser,
+        string? behaviourUser,
+        IReadOnlyList<UserSession> openSessions,
+        IReadOnlyList<FleetMetricSnapshot> snaps)
+    {
+        static string? Norm(string? u) => string.IsNullOrWhiteSpace(u) ? null : u.Trim();
+
+        var behaviour = Norm(behaviourUser);
+        if (behaviour is not null && !SupportAccount.IsOpsSupport(behaviour))
+            return behaviour;
+
+        var fromSnaps = snaps
+            .AsEnumerable()
+            .Reverse()
+            .Where(s => s.TuflowRunning)
+            .Select(s => Norm(s.Username))
+            .FirstOrDefault(u => u is not null && !SupportAccount.IsOpsSupport(u));
+        if (fromSnaps is not null)
+            return fromSnaps;
+
+        var sess = openSessions
+            .Where(s => !string.IsNullOrWhiteSpace(s.Username) && !SupportAccount.IsOpsSupport(s.Username, s.Domain))
+            .OrderByDescending(s => s.State == SessionState.Active)
+            .ThenByDescending(s => s.LastObservedUtc)
+            .FirstOrDefault();
+        if (sess is not null)
+            return string.IsNullOrWhiteSpace(sess.Domain) ? sess.Username.Trim() : $"{sess.Domain.Trim()}\\{sess.Username.Trim()}";
+
+        if (behaviour is not null)
+            return behaviour;
+
+        return Norm(latestSnapshotUser);
+    }
+
+    private static bool UsersMatch(string sessionUsername, string? sessionDomain, string displayUser)
+    {
+        if (string.Equals(sessionUsername, displayUser, StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (!string.IsNullOrWhiteSpace(sessionDomain))
+        {
+            var combined = $"{sessionDomain.Trim()}\\{sessionUsername.Trim()}";
+            if (string.Equals(combined, displayUser, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        var slash = displayUser.IndexOf('\\');
+        if (slash > 0)
+        {
+            var bare = displayUser[(slash + 1)..];
+            if (string.Equals(sessionUsername, bare, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
     }
 
     public Task<int> PurgeSnapshotsOlderThanAsync(int retentionDays, CancellationToken ct)
@@ -458,7 +616,11 @@ public class FleetDashboardService(HeimdallDbContext db)
             }
 
             if (s.GpuPercent is double gpu)
-                gpuHours += (gpu / 100.0) * dtHours;
+            {
+                var sane = SanitizeGpuPercent(gpu);
+                if (sane is double g)
+                    gpuHours += (g / 100.0) * dtHours;
+            }
             if (s.CpuPercent is double cpu)
                 cpuHours += (cpu / 100.0) * dtHours;
             if (s.RamUsedMb is double ramMb)
@@ -488,6 +650,22 @@ public class FleetDashboardService(HeimdallDbContext db)
             netOutGb);
     }
 
+    /// <summary>
+    /// Drop GPU Engine counter glitches (seen as 1e13+% on some NVIDIA hosts). Multi-GPU can exceed 100%;
+    /// 1000% is a generous ceiling (~10× full engines).
+    /// </summary>
+    public const double MaxSaneGpuPercent = 1000.0;
+
+    public static double? SanitizeGpuPercent(double? gpu)
+    {
+        if (gpu is null) return null;
+        if (double.IsNaN(gpu.Value) || double.IsInfinity(gpu.Value) || gpu.Value < 0)
+            return null;
+        if (gpu.Value > MaxSaneGpuPercent)
+            return null;
+        return gpu.Value;
+    }
+
     private static double? Avg(IReadOnlyList<FleetMetricSnapshot> list, Func<FleetMetricSnapshot, double?> select)
     {
         var values = list.Select(select).Where(v => v is not null).Select(v => v!.Value).ToList();
@@ -515,6 +693,7 @@ public class FleetDashboardService(HeimdallDbContext db)
     public sealed record LiveFleetRow(
         int MachineId,
         string Hostname,
+        string? FriendlyName,
         string? LastIp,
         string? Username,
         bool TuflowRunning,
@@ -531,7 +710,24 @@ public class FleetDashboardService(HeimdallDbContext db)
         double TodayActiveHours,
         double TodayGpuHours,
         DateTimeOffset? LastSampleUtc,
-        DateTimeOffset LastSeenUtc);
+        DateTimeOffset LastSeenUtc,
+        int? TeamId = null,
+        string? TeamName = null,
+        SessionState? SessionState = null,
+        /// <summary>Detected run launch (CPU/GPU elevated for 2 samples) when State is Active/Watching.</summary>
+        DateTimeOffset? DetectedRunStartedUtc = null,
+        /// <summary>Detected stop time for the latest Ended run (shown until the next run starts).</summary>
+        DateTimeOffset? DetectedRunEndedUtc = null,
+        /// <summary>TuflowBehaviourStates.Active/Watching/Ended when driving Active-column timestamps; else null.</summary>
+        string? DetectedRunState = null,
+        int? TuflowInstanceCount = null,
+        int? ClaimedHpcSeats = null,
+        int? ClaimedClassicSeats = null,
+        string? TuflowClaimDetail = null)
+    {
+        public string DisplayName =>
+            string.IsNullOrWhiteSpace(FriendlyName) ? Hostname : FriendlyName!;
+    }
 
     public sealed record FleetMetrics(
         int SampleCount,
