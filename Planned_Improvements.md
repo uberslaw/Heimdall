@@ -272,6 +272,44 @@ Heimdall should treat the **batch path** (and optional stop script) as the allow
 
 ---
 
+## Specialization → team software review
+
+**Canonical requirements:** [`docs/spec-team-review-requirements.md`](docs/spec-team-review-requirements.md)
+
+Parked summary: auto-add newly discovered/classified Spec apps (path + exe) to the machine’s team **primary** AppList; Applications review page for Continue vs Ignore; per-team/per-machine ignore lists; idle weekly agent inventory (CPU+GPU &lt; 50%); presence cleanup with UNC/non-`C:\` sticky paths; 12‑month inactive flag.
+
+**Also park:** Applications back channel to find ignored path+exe and re-track (after review Ignore).
+
+---
+
+## Fleet Apps (Applications nav)
+
+**Goal:** Fleet-wide software catalogue under **Applications → Fleet Apps**, app-primary (not per-machine).
+
+### List page
+
+- Same **name** and **location** (path) presentation as Discovery.
+- Column: **number of machines** that have the software.
+- That count is **clickable**.
+
+### Drill-down page (one app / path+exe)
+
+- Software name (and path) as header.
+- Table of **all machines** that have it, with:
+  - First detected
+  - Last run
+  - How often it is run (frequency)
+  - Average run time
+  - Average hardware resource usage (CPU / GPU / memory as available from samples)
+
+### Dependencies / notes
+
+- Benefits from path+exe identity and app↔machine presence work in `docs/spec-team-review-requirements.md`.
+- Usage stats come from existing `ProcessRuns` (and related metrics); may need path-aware aggregation if multiple paths share an exe name.
+- 12‑month inactive flag can surface here as a badge/filter.
+
+---
+
 ## Load Lab (resource stress / tracking validation)
 
 Parked **2026-08-12**. Goal: run controlled load on a host so we can confirm Heimdall agent sampling + dashboard tracking (CPU / GPU / disk / network) behave as expected — **real load**, never fake metrics in the agent.
