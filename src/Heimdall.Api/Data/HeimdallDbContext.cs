@@ -17,12 +17,16 @@ public class HeimdallDbContext(DbContextOptions<HeimdallDbContext> options) : Db
     public DbSet<Team> Teams => Set<Team>();
     public DbSet<PersonTeam> PersonTeams => Set<PersonTeam>();
     public DbSet<MachineBooking> MachineBookings => Set<MachineBooking>();
+    public DbSet<MachineSoftwareCapability> MachineSoftwareCapabilities => Set<MachineSoftwareCapability>();
     public DbSet<UtilizationCriteria> UtilizationCriteria => Set<UtilizationCriteria>();
     public DbSet<AppLicenseCost> AppLicenseCosts => Set<AppLicenseCost>();
+    public DbSet<AppLicensePurchase> AppLicensePurchases => Set<AppLicensePurchase>();
     public DbSet<AppList> AppLists => Set<AppList>();
     public DbSet<AppListEntry> AppListEntries => Set<AppListEntry>();
     public DbSet<AppListAssignment> AppListAssignments => Set<AppListAssignment>();
     public DbSet<TeamAppListLink> TeamAppListLinks => Set<TeamAppListLink>();
+    public DbSet<SpecReviewItem> SpecReviewItems => Set<SpecReviewItem>();
+    public DbSet<SpecStaleAlert> SpecStaleAlerts => Set<SpecStaleAlert>();
     public DbSet<MachineAppListOverride> MachineAppListOverrides => Set<MachineAppListOverride>();
     public DbSet<AppListAuditLog> AppListAuditLogs => Set<AppListAuditLog>();
     public DbSet<MachineIdentityEvent> MachineIdentityEvents => Set<MachineIdentityEvent>();
@@ -36,7 +40,14 @@ public class HeimdallDbContext(DbContextOptions<HeimdallDbContext> options) : Db
     public DbSet<FleetDashboardMachine> FleetDashboardMachines => Set<FleetDashboardMachine>();
     public DbSet<FleetMetricSnapshot> FleetMetricSnapshots => Set<FleetMetricSnapshot>();
     public DbSet<TuflowRunRecord> TuflowRunRecords => Set<TuflowRunRecord>();
+    public DbSet<TuflowQueue> TuflowQueues => Set<TuflowQueue>();
+    public DbSet<TuflowQueueItem> TuflowQueueItems => Set<TuflowQueueItem>();
+    public DbSet<TuflowBehaviourRun> TuflowBehaviourRuns => Set<TuflowBehaviourRun>();
+    public DbSet<TuflowBehaviourSample> TuflowBehaviourSamples => Set<TuflowBehaviourSample>();
     public DbSet<CustomTheme> CustomThemes => Set<CustomTheme>();
+    public DbSet<SiteUsageEvent> SiteUsageEvents => Set<SiteUsageEvent>();
+    public DbSet<ApiHealthSample> ApiHealthSamples => Set<ApiHealthSample>();
+    public DbSet<ApiHealthIncident> ApiHealthIncidents => Set<ApiHealthIncident>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -143,6 +154,16 @@ public class HeimdallDbContext(DbContextOptions<HeimdallDbContext> options) : Db
                 .OnDelete(DeleteBehavior.Cascade);
         });
 
+        modelBuilder.Entity<MachineSoftwareCapability>(e =>
+        {
+            e.HasIndex(x => new { x.MachineId, x.Label }).IsUnique();
+            e.HasIndex(x => x.Status);
+            e.HasOne(x => x.Machine)
+                .WithMany()
+                .HasForeignKey(x => x.MachineId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
         modelBuilder.Entity<UtilizationCriteria>(e =>
         {
             e.HasIndex(x => new { x.Scope, x.ScopeValue });
@@ -151,6 +172,15 @@ public class HeimdallDbContext(DbContextOptions<HeimdallDbContext> options) : Db
         modelBuilder.Entity<AppLicenseCost>(e =>
         {
             e.HasIndex(x => x.ProcessName).IsUnique();
+        });
+
+        modelBuilder.Entity<AppLicensePurchase>(e =>
+        {
+            e.HasIndex(x => new { x.ProcessName, x.PurchaseYear, x.SoftwareName });
+            e.HasOne(x => x.ProcessCatalogEntry)
+                .WithMany()
+                .HasForeignKey(x => x.ProcessCatalogEntryId)
+                .OnDelete(DeleteBehavior.SetNull);
         });
 
         modelBuilder.Entity<AppList>(e =>
@@ -176,6 +206,22 @@ public class HeimdallDbContext(DbContextOptions<HeimdallDbContext> options) : Db
                 .WithMany(x => x.TeamLinks)
                 .HasForeignKey(x => x.AppListId)
                 .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<SpecReviewItem>(e =>
+        {
+            e.HasIndex(x => new { x.TeamId, x.ProcessName, x.ExecutablePath }).IsUnique();
+            e.HasIndex(x => x.Status);
+            e.HasOne(x => x.Team)
+                .WithMany()
+                .HasForeignKey(x => x.TeamId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<SpecStaleAlert>(e =>
+        {
+            e.HasIndex(x => new { x.ProcessName, x.ExecutablePath });
+            e.HasIndex(x => x.ResolvedUtc);
         });
 
         modelBuilder.Entity<MachineAppListOverride>(e =>
@@ -299,9 +345,76 @@ public class HeimdallDbContext(DbContextOptions<HeimdallDbContext> options) : Db
                 .OnDelete(DeleteBehavior.Cascade);
         });
 
+        modelBuilder.Entity<TuflowQueue>(e =>
+        {
+            e.HasIndex(x => x.MachineId);
+            e.HasIndex(x => x.IsTemplate);
+            e.HasOne(x => x.Machine)
+                .WithMany()
+                .HasForeignKey(x => x.MachineId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<TuflowQueueItem>(e =>
+        {
+            e.HasIndex(x => new { x.QueueId, x.Priority, x.Id });
+            e.HasIndex(x => x.State);
+            e.HasIndex(x => x.AssignedMachineId);
+            e.HasIndex(x => x.RunId);
+            e.HasOne(x => x.Queue)
+                .WithMany(x => x.Items)
+                .HasForeignKey(x => x.QueueId)
+                .OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(x => x.AssignedMachine)
+                .WithMany()
+                .HasForeignKey(x => x.AssignedMachineId)
+                .OnDelete(DeleteBehavior.SetNull);
+        });
+
+        modelBuilder.Entity<TuflowBehaviourRun>(e =>
+        {
+            e.HasIndex(x => x.RunId).IsUnique();
+            e.HasIndex(x => new { x.MachineId, x.State });
+            e.HasIndex(x => new { x.MachineId, x.DetectedStartUtc });
+            e.HasOne(x => x.Machine)
+                .WithMany()
+                .HasForeignKey(x => x.MachineId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<TuflowBehaviourSample>(e =>
+        {
+            e.HasIndex(x => new { x.BehaviourRunId, x.SampledAtUtc });
+            e.HasOne(x => x.BehaviourRun)
+                .WithMany(x => x.Samples)
+                .HasForeignKey(x => x.BehaviourRunId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
         modelBuilder.Entity<CustomTheme>(e =>
         {
             e.HasIndex(x => x.Name);
+        });
+
+        modelBuilder.Entity<SiteUsageEvent>(e =>
+        {
+            e.HasIndex(x => x.OccurredUtc);
+            e.HasIndex(x => new { x.EventType, x.OccurredUtc });
+            e.HasIndex(x => new { x.UserName, x.OccurredUtc });
+            e.HasIndex(x => new { x.Path, x.OccurredUtc });
+            e.HasIndex(x => x.PageViewId);
+            e.HasIndex(x => x.SessionId);
+        });
+
+        modelBuilder.Entity<ApiHealthSample>(e =>
+        {
+            e.HasIndex(x => x.SampledAtUtc);
+        });
+
+        modelBuilder.Entity<ApiHealthIncident>(e =>
+        {
+            e.HasIndex(x => x.StartedUtc);
+            e.HasIndex(x => x.EndedUtc);
         });
     }
 }

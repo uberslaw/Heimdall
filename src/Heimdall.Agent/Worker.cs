@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Runtime.Versioning;
 using Heimdall.Agent.Collectors;
 using Heimdall.Agent.Services;
+using Heimdall.Shared;
 using Heimdall.Shared.Contracts;
 
 namespace Heimdall.Agent;
@@ -24,6 +25,15 @@ public sealed class Worker(
     private readonly Dictionary<string, ProcessRunDto> _processBuffer = new(StringComparer.OrdinalIgnoreCase);
     private OfflineQueue? _queue;
     private bool _sendInventoryNextUpload;
+    private bool _weeklyInventoryThrottle;
+    private WeeklyInventoryState? _weeklyInventory;
+    private string? _weeklyInventoryPath;
+    private DateTimeOffset _nextWeeklyInventoryCheck = DateTimeOffset.MinValue;
+    private DiskUsageScanRequestDto? _pendingDiskScan;
+    private Task<DiskUsageScanResultDto>? _diskScanTask;
+    private DiskUsageScanResultDto? _diskScanResultReady;
+    private DiskUsageScanProgressDto? _diskScanProgressReady;
+    private readonly object _diskScanGate = new();
     private readonly HashSet<string> _executedPendingCommands = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> _commandsToAck = [];
     private readonly List<CommandExecutionReportDto> _commandReports = [];
@@ -49,6 +59,10 @@ public sealed class Worker(
     private DateTimeOffset _nextTuflowPoll = DateTimeOffset.MinValue;
     private static readonly TimeSpan TuflowPollInterval = TimeSpan.FromSeconds(20);
 
+    // Fast disk-usage scan poll — same cadence as TUFLOW so Scan is not stuck behind config refresh.
+    private DateTimeOffset _nextDiskUsagePoll = DateTimeOffset.MinValue;
+    private static readonly TimeSpan DiskUsagePollInterval = TimeSpan.FromSeconds(20);
+
     [SupportedOSPlatform("windows")]
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -57,13 +71,25 @@ public sealed class Worker(
         var configuredQueue = configuration["Heimdall:QueuePath"];
         var queuePath = string.IsNullOrWhiteSpace(configuredQueue)
             ? Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
                 "Heimdall",
                 "queue.db")
             : configuredQueue;
-        _queue = new OfflineQueue(queuePath);
+        _queue = new OfflineQueue(
+            queuePath,
+            ResolveQueueMaxBytes(configuration),
+            ResolveQueueMaxRetentionDays(configuration));
+        _weeklyInventoryPath = Path.Combine(
+            Path.GetDirectoryName(queuePath) ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Heimdall"),
+            "weekly-inventory.json");
+        _weeklyInventory = WeeklyInventoryState.LoadOrCreate(_weeklyInventoryPath);
 
-        logger.LogInformation("Heimdall agent starting on {Hostname}", hostname);
+        logger.LogInformation(
+            "Heimdall agent starting on {Hostname}; offline queue {Queue} (cap {CapMb} MB, retain {RetainDays}d gzip)",
+            hostname,
+            queuePath,
+            _queue.MaxBytes / (1024 * 1024),
+            _queue.MaxRetentionDays);
         RefreshHardware(hostname, force: true);
 
         while (!stoppingToken.IsCancellationRequested)
@@ -78,6 +104,8 @@ public sealed class Worker(
                     _config = remote;
                     if (remote.PendingAppAnalysis)
                         _sendInventoryNextUpload = true;
+                    if (remote.PendingDiskUsageScan is not null)
+                        QueueDiskUsageScan(hostname, remote.PendingDiskUsageScan);
                     ProcessPendingCommands(remote.PendingCommands);
                     TuflowRunHelper.TryStartIfRequested(remote.PendingTuflowStart, logger);
                     if (remote.PendingClientUpdate is not null
@@ -86,8 +114,22 @@ public sealed class Worker(
                     {
                         await TryProcessClientUpdateAsync(remote.PendingClientUpdate, stoppingToken);
                     }
+
+                    if (remote.PendingCommands.Any(c =>
+                            string.Equals(c, RemoteMachineCommands.DepositClientPack, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        await TryProcessDepositClientPackAsync(remote.PendingClientDeposit, stoppingToken);
+                    }
+
+                    if (remote.PendingCommands.Any(c =>
+                            string.Equals(c, RemoteMachineCommands.SetApiBaseUrl, StringComparison.OrdinalIgnoreCase))
+                        && !string.IsNullOrWhiteSpace(remote.PendingApiBaseUrl))
+                    {
+                        await TryProcessSetApiBaseUrlAsync(hostname, group, remote.PendingApiBaseUrl, stoppingToken);
+                    }
+
                     logger.LogInformation("Config refreshed v{Version}; tracking {Count} processes{Inventory}{Commands}",
-                        _config.ConfigVersion, _config.IncludeProcesses.Count + _config.KnownApps.Count(a => a.Enabled),
+                        _config.ConfigVersion, _config.IncludeProcesses.Count,
                         remote.PendingAppAnalysis ? "; inventory requested" : "",
                         remote.PendingCommands.Count > 0 ? $"; pending commands: {string.Join(", ", remote.PendingCommands)}" : "");
                 }
@@ -129,9 +171,136 @@ public sealed class Worker(
             await RunResourceSamplingTickAsync(hostname, now, stoppingToken);
             await RunFleetSamplingTickAsync(hostname, now, stoppingToken);
             await RunTuflowPollTickAsync(hostname, now, stoppingToken);
+            await RunDiskUsagePollTickAsync(hostname, now, stoppingToken);
+            TryScheduleWeeklyInventory(now);
 
             await Task.Delay(1000, stoppingToken);
         }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private void QueueDiskUsageScan(string hostname, DiskUsageScanRequestDto request)
+    {
+        lock (_diskScanGate)
+        {
+            if (_pendingDiskScan is not null
+                && string.Equals(_pendingDiskScan.ScanId, request.ScanId, StringComparison.OrdinalIgnoreCase))
+                return;
+            if (_diskScanTask is { IsCompleted: false })
+            {
+                // Already scanning something else — keep latest request for after.
+                _pendingDiskScan = request;
+                return;
+            }
+
+            _pendingDiskScan = request;
+            var scanReq = request;
+            var host = hostname;
+            logger.LogInformation(
+                "Disk usage scan queued: {Root} (min file {MinMb} MB, top {Top}, max {MaxSec}s)",
+                DiskUsageScanRoots.FormatForDisplay(scanReq.RootPath), scanReq.MinFileMb, scanReq.TopFolderCount, scanReq.MaxSeconds);
+
+            void OnProgress(DiskUsageScanProgressDto progress)
+            {
+                lock (_diskScanGate)
+                    _diskScanProgressReady = progress;
+                _ = api.ReportDiskUsageProgressAsync(host, progress, CancellationToken.None);
+            }
+
+            _diskScanTask = Task.Run(() =>
+            {
+                try
+                {
+                    return DiskUsageScanner.Scan(scanReq, OnProgress);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Disk usage scan failed");
+                    return new DiskUsageScanResultDto
+                    {
+                        ScanId = scanReq.ScanId,
+                        RootPath = scanReq.RootPath,
+                        CompletedUtc = DateTimeOffset.UtcNow,
+                        ElapsedSeconds = 0,
+                        Error = ex.Message
+                    };
+                }
+            });
+
+            _ = _diskScanTask.ContinueWith(t =>
+            {
+                DiskUsageScanResultDto? result = null;
+                if (t.Status == TaskStatus.RanToCompletion)
+                    result = t.Result;
+                DiskUsageScanRequestDto? next = null;
+                lock (_diskScanGate)
+                {
+                    if (result is not null)
+                        _diskScanResultReady = result;
+                    if (_pendingDiskScan is not null
+                        && string.Equals(_pendingDiskScan.ScanId, scanReq.ScanId, StringComparison.OrdinalIgnoreCase))
+                        _pendingDiskScan = null;
+                    // A newer request may have been parked while this scan ran — start it next.
+                    if (_pendingDiskScan is not null
+                        && !string.Equals(_pendingDiskScan.ScanId, scanReq.ScanId, StringComparison.OrdinalIgnoreCase))
+                        next = _pendingDiskScan;
+                    _diskScanTask = null;
+                }
+                logger.LogInformation(
+                    "Disk usage scan finished: folders={Folders} files={Files} truncated={Truncated} err={Error}",
+                    result?.TopFolders.Count, result?.LargeFiles.Count, result?.Truncated, result?.Error);
+                if (next is not null)
+                    QueueDiskUsageScan(host, next);
+            }, TaskScheduler.Default);
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private void TryScheduleWeeklyInventory(DateTimeOffset now)
+    {
+        if (_weeklyInventory is null || _weeklyInventoryPath is null)
+            return;
+        if (now < _nextWeeklyInventoryCheck)
+            return;
+        _nextWeeklyInventoryCheck = now.AddMinutes(5);
+
+        if (!_weeklyInventory.ShouldAttempt(now, out _))
+        {
+            _weeklyInventory.Save(_weeklyInventoryPath);
+            return;
+        }
+
+        // Idle gate: CPU and GPU both under 50% (missing GPU treated as 0).
+        double? cpu = null;
+        double? gpu = null;
+        try
+        {
+            var sample = ResourceMetricsCollector.Collect();
+            cpu = sample.CpuPercent;
+            gpu = sample.GpuPercent;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Weekly inventory idle sample failed");
+        }
+
+        var cpuOk = cpu is null or < 50;
+        var gpuOk = gpu is null or < 50;
+        if (!cpuOk || !gpuOk)
+        {
+            _weeklyInventory.RecordIdleFailure(now);
+            _weeklyInventory.Save(_weeklyInventoryPath);
+            logger.LogInformation(
+                "Weekly inventory deferred (CPU={Cpu} GPU={Gpu} attempts={Attempts}/6); retry after {Retry}",
+                cpu, gpu, _weeklyInventory.FailedIdleAttempts, _weeklyInventory.NextRetryUtc);
+            return;
+        }
+
+        _sendInventoryNextUpload = true;
+        _weeklyInventoryThrottle = true;
+        // Success is recorded in FlushAsync after inventory is actually collected.
+        _weeklyInventory.Save(_weeklyInventoryPath);
+        logger.LogInformation("Weekly opportunistic inventory queued (CPU={Cpu} GPU={Gpu})", cpu, gpu);
     }
 
     [SupportedOSPlatform("windows")]
@@ -184,14 +353,27 @@ public sealed class Worker(
         {
             try
             {
-                discovered = ProcessCollector.DiscoverInventory().ToList();
-                logger.LogInformation("Sending process inventory ({Count} processes) for app analysis", discovered.Count);
+                var throttle = _weeklyInventoryThrottle;
+                discovered = ProcessCollector.DiscoverInventory(throttle).ToList();
+                logger.LogInformation("Sending process inventory ({Count} processes) for app analysis{Throttle}",
+                    discovered.Count, throttle ? " (throttled)" : "");
+                if (_weeklyInventoryThrottle && _weeklyInventory is not null && _weeklyInventoryPath is not null)
+                {
+                    _weeklyInventory.RecordSuccess(DateTimeOffset.UtcNow);
+                    _weeklyInventory.Save(_weeklyInventoryPath);
+                }
             }
             catch (Exception ex)
             {
                 logger.LogWarning(ex, "Process inventory failed");
+                if (_weeklyInventoryThrottle && _weeklyInventory is not null && _weeklyInventoryPath is not null)
+                {
+                    _weeklyInventory.RecordIdleFailure(DateTimeOffset.UtcNow);
+                    _weeklyInventory.Save(_weeklyInventoryPath);
+                }
             }
             _sendInventoryNextUpload = false;
+            _weeklyInventoryThrottle = false;
         }
 
         var hw = _hardware;
@@ -214,6 +396,22 @@ public sealed class Worker(
         lock (_commandReports)
         {
             reports = _commandReports.ToList();
+        }
+
+        DiskUsageScanResultDto? diskScan = null;
+        DiskUsageScanProgressDto? diskProgress = null;
+        lock (_diskScanGate)
+        {
+            if (_diskScanResultReady is not null)
+            {
+                diskScan = _diskScanResultReady;
+                _diskScanResultReady = null;
+            }
+            if (_diskScanProgressReady is not null && diskScan is null)
+            {
+                diskProgress = _diskScanProgressReady;
+                // Keep latest until result ships; next upload can refresh.
+            }
         }
 
         var batch = new IngestBatchDto
@@ -249,20 +447,43 @@ public sealed class Worker(
                 DiskVolumes = volumes,
                 PrimaryIpAddress = NetworkInfoHelper.TryGetPrimaryIPv4(),
                 TermServiceStatus = TermServiceHelper.GetStatus(),
-                TuflowRunStatus = TuflowRunHelper.ReadCurrentStatus(),
+                TuflowRunStatus = TuflowRunHelper.ReadCurrentStatus(logger),
                 AcknowledgedCommands = acks,
                 CommandExecutionReports = reports
             },
             Sessions = sessions,
             ProcessRuns = processes,
-            DiscoveredProcesses = discovered
+            DiscoveredProcesses = discovered,
+            DiskUsageScan = diskScan,
+            DiskUsageScanProgress = diskProgress
         };
 
-        var ok = await api.UploadAsync(batch, ct);
-        if (!ok)
+        var upload = await api.UploadIngestAsync(batch, ct);
+        if (upload != TelemetryUploadResult.Ok)
         {
-            _queue?.Enqueue(batch);
-            logger.LogWarning("Queued batch offline ({Sessions} sessions, {Processes} processes)", sessions.Count, processes.Count);
+            // Keep disk-scan payload for the next successful upload (don't drop the only copy).
+            if (diskScan is not null || diskProgress is not null)
+            {
+                lock (_diskScanGate)
+                {
+                    if (diskScan is not null && _diskScanResultReady is null)
+                        _diskScanResultReady = diskScan;
+                    if (diskProgress is not null && _diskScanProgressReady is null)
+                        _diskScanProgressReady = diskProgress;
+                }
+            }
+
+            if (upload == TelemetryUploadResult.Permanent)
+            {
+                logger.LogWarning(
+                    "Ingest rejected permanently — not queued ({Sessions} sessions, {Processes} processes)",
+                    sessions.Count, processes.Count);
+            }
+            else
+            {
+                QueueOfflineIngest(batch, sessions.Count, processes.Count);
+            }
+
             return;
         }
 
@@ -290,18 +511,100 @@ public sealed class Worker(
             }
         }
 
+        await DrainOfflineQueueAsync(ct);
+    }
+
+    private void QueueOfflineIngest(IngestBatchDto batch, int sessionCount, int processCount)
+    {
+        if (_queue is null) return;
+        _queue.EnqueueIngest(batch);
+        var (count, bytes) = _queue.GetStats();
+        logger.LogWarning(
+            "Queued ingest offline ({Sessions} sessions, {Processes} processes); queue {Count} items ≈ {Mb:0.0} MB",
+            sessionCount, processCount, count, bytes / (1024.0 * 1024.0));
+    }
+
+    private void QueueOfflineFleet(FleetSnapshotDto dto)
+    {
+        if (_queue is null) return;
+        _queue.EnqueueFleet(dto);
+        var (count, bytes) = _queue.GetStats();
+        logger.LogWarning(
+            "Queued fleet snapshot offline; queue {Count} items ≈ {Mb:0.0} MB",
+            count, bytes / (1024.0 * 1024.0));
+    }
+
+    private void QueueOfflineResource(ResourceSampleReportDto dto)
+    {
+        if (_queue is null) return;
+        _queue.EnqueueResourceSample(dto);
+        var (count, bytes) = _queue.GetStats();
+        logger.LogWarning(
+            "Queued resource sample offline; queue {Count} items ≈ {Mb:0.0} MB",
+            count, bytes / (1024.0 * 1024.0));
+    }
+
+    private async Task DrainOfflineQueueAsync(CancellationToken ct)
+    {
         if (_queue is null) return;
 
-        var pending = _queue.Peek(20);
-        var acked = new List<long>();
-        foreach (var (id, queued) in pending)
+        // Drain in FIFO order across kinds so sessions/fleet stay chronologically coherent.
+        for (var pass = 0; pass < 25; pass++)
         {
-            if (await api.UploadAsync(queued, ct))
-                acked.Add(id);
-            else
+            var pending = _queue.Peek(20);
+            if (pending.Count == 0)
+                return;
+
+            var acked = new List<long>();
+            var stop = false;
+            foreach (var item in pending)
+            {
+                if (item.Corrupt)
+                {
+                    logger.LogWarning("Dropping corrupt offline queue item {Id} ({Kind})", item.Id, item.Kind);
+                    acked.Add(item.Id);
+                    continue;
+                }
+
+                TelemetryUploadResult result;
+                try
+                {
+                    result = item.Kind switch
+                    {
+                        OfflineQueue.KindFleet => item.AsFleet() is { } fleet
+                            ? await api.ReportFleetSnapshotResultAsync(fleet, ct)
+                            : TelemetryUploadResult.Permanent,
+                        OfflineQueue.KindResourceSample => item.AsResource() is { } sample
+                            ? await api.ReportResourceSampleResultAsync(sample, ct)
+                            : TelemetryUploadResult.Permanent,
+                        _ => item.AsIngest() is { } ingest
+                            ? await api.UploadIngestAsync(ingest, ct)
+                            : TelemetryUploadResult.Permanent
+                    };
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Offline drain failed for item {Id}", item.Id);
+                    result = TelemetryUploadResult.Retryable;
+                }
+
+                if (result == TelemetryUploadResult.Ok || result == TelemetryUploadResult.Permanent)
+                {
+                    if (result == TelemetryUploadResult.Permanent)
+                        logger.LogWarning("Dropping offline queue item {Id} ({Kind}) after permanent failure", item.Id, item.Kind);
+                    acked.Add(item.Id);
+                    continue;
+                }
+
+                // Retryable — stop this drain pass; try again after the next successful online upload.
+                stop = true;
                 break;
+            }
+
+            _queue.Remove(acked);
+            if (stop || acked.Count == 0)
+                return;
         }
-        _queue.Remove(acked);
     }
 
     /// <summary>
@@ -360,16 +663,25 @@ public sealed class Worker(
             if (_resourceCalibrationBuffer.Count == CalibrationSampleCount)
             {
                 var report = BuildReport(hostname, sample, _resourceCalibrationBuffer, _resourceFavoriteNames, isCalibrationAverage: true);
-                await api.ReportResourceSampleAsync(report, ct);
+                await UploadOrQueueResourceAsync(report, ct);
                 _nextResourceSample = now.AddSeconds(ResourceSteadyStateInterval.TotalSeconds);
             }
         }
         else
         {
             var report = BuildReport(hostname, sample, burst: null, _resourceFavoriteNames, isCalibrationAverage: false);
-            await api.ReportResourceSampleAsync(report, ct);
+            await UploadOrQueueResourceAsync(report, ct);
             _nextResourceSample = now.Add(ResourceSteadyStateInterval);
         }
+    }
+
+    private async Task UploadOrQueueResourceAsync(ResourceSampleReportDto report, CancellationToken ct)
+    {
+        var result = await api.ReportResourceSampleResultAsync(report, ct);
+        if (result == TelemetryUploadResult.Ok)
+            await DrainOfflineQueueAsync(ct);
+        else if (result == TelemetryUploadResult.Retryable)
+            QueueOfflineResource(report);
     }
 
     /// <summary>
@@ -434,8 +746,6 @@ public sealed class Worker(
         if (now < _nextFleetSample)
             return;
 
-        _nextFleetSample = now.Add(FleetSampleInterval);
-
         ResourceMetricsCollector.Sample sample;
         try
         {
@@ -444,14 +754,37 @@ public sealed class Worker(
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Fleet sampling collect failed for {Host}", hostname);
+            _nextFleetSample = now.Add(FleetSampleInterval);
             return;
         }
 
         var processNames = _config.FleetProcessNames is { Count: > 0 }
             ? _config.FleetProcessNames
             : ["tuflow"];
-        var tuflowRunning = IsFleetProcessRunning(sample, processNames);
+        var tuflowRunningQuick = IsFleetProcessRunning(sample, processNames);
+        // CommandLine WMI is heavier — only when a fleet process is already visible.
+        var claim = tuflowRunningQuick
+            ? TuflowProcessInspector.Inspect(processNames)
+            : TuflowLicenseClaimEstimator.Aggregate([]);
+        var tuflowRunning = claim.InstanceCount > 0 || tuflowRunningQuick;
+        // Faster GPU/process cadence while TUFLOW is present (or still ending) — not globally.
+        var interval = tuflowRunning
+            ? TimeSpan.FromSeconds(TuflowBehaviourDefaults.FastSampleSeconds)
+            : FleetSampleInterval;
+        _nextFleetSample = now.Add(interval);
+
         var processUtil = AggregateFleetProcessUtil(sample, processNames);
+        var fleetPids = claim.Processes.Count > 0
+            ? claim.Processes.Select(p => p.ProcessId).Where(pid => pid > 0).Distinct().ToList()
+            : sample.ProcessesByName
+                .Where(kv => MatchesFleetProcess(kv.Key, processNames))
+                .Select(kv => kv.Value.ProcessId)
+                .Where(pid => pid > 0)
+                .Distinct()
+                .ToList();
+        var gpuEngines = tuflowRunning && fleetPids.Count > 0
+            ? ResourceMetricsCollector.CollectGpuEngineSightingsForPids(fleetPids)
+            : [];
 
         static double? BytesToMBps(double? bytesPerSec) =>
             bytesPerSec is null ? null : Math.Round(bytesPerSec.Value / (1024.0 * 1024.0), 3);
@@ -477,12 +810,22 @@ public sealed class Worker(
             TopCpuProcesses = ResourceMetricsCollector.TopByCpu(sample, 5),
             TopGpuProcesses = ResourceMetricsCollector.TopByGpu(sample, 5),
             TopDiskReadProcesses = ResourceMetricsCollector.TopByDiskRead(sample, 5),
-            TopDiskWriteProcesses = ResourceMetricsCollector.TopByDiskWrite(sample, 5)
+            TopDiskWriteProcesses = ResourceMetricsCollector.TopByDiskWrite(sample, 5),
+            GpuEngineSightings = gpuEngines,
+            SampleIntervalSeconds = (int)interval.TotalSeconds,
+            TuflowInstanceCount = claim.InstanceCount,
+            ClaimedHpcSeats = claim.ClaimedHpcSeats,
+            ClaimedClassicSeats = claim.ClaimedClassicSeats,
+            TuflowClaimDetail = string.IsNullOrWhiteSpace(claim.Detail) ? null : claim.Detail
         };
 
-        var ok = await api.ReportFleetSnapshotAsync(dto, ct);
-        if (!ok)
-            logger.LogDebug("Fleet snapshot upload failed for {Host} (dropped)", hostname);
+        var fleetResult = await api.ReportFleetSnapshotResultAsync(dto, ct);
+        if (fleetResult == TelemetryUploadResult.Ok)
+            await DrainOfflineQueueAsync(ct);
+        else if (fleetResult == TelemetryUploadResult.Retryable)
+            QueueOfflineFleet(dto);
+        else
+            logger.LogWarning("Fleet snapshot rejected permanently for {Host} — not queued", hostname);
     }
 
     private static bool MatchesFleetProcess(string name, IReadOnlyList<string> patterns)
@@ -560,6 +903,20 @@ public sealed class Worker(
             TryExecuteTuflowStopFastPath();
     }
 
+    private async Task RunDiskUsagePollTickAsync(string hostname, DateTimeOffset now, CancellationToken ct)
+    {
+        if (now < _nextDiskUsagePoll)
+            return;
+
+        _nextDiskUsagePoll = now.Add(DiskUsagePollInterval);
+
+        var pending = await api.GetDiskUsagePendingAsync(hostname, ct);
+        if (pending?.PendingDiskUsageScan is null)
+            return;
+
+        QueueDiskUsageScan(hostname, pending.PendingDiskUsageScan);
+    }
+
     /// <summary>
     /// Shares _executedPendingCommands/_commandsToAck with ProcessPendingCommands on purpose —
     /// both this fast tick and the slower config-refresh path can see TuflowStopGraceful and race to
@@ -608,6 +965,68 @@ public sealed class Worker(
         }
     }
 
+    private async Task TryProcessDepositClientPackAsync(ClientDepositRequestDto? depositRequest, CancellationToken ct)
+    {
+        const string command = RemoteMachineCommands.DepositClientPack;
+        if (_executedPendingCommands.Contains(command))
+            return;
+
+        var (ack, success, detail) = await ClientPackDepositHelper.TryDepositAsync(api, logger, ct, depositRequest);
+        RecordCommandReport(command, success, detail);
+        if (!ack)
+            return;
+
+        _executedPendingCommands.Add(command);
+        lock (_commandsToAck)
+        {
+            if (!_commandsToAck.Contains(command, StringComparer.OrdinalIgnoreCase))
+                _commandsToAck.Add(command);
+        }
+    }
+
+    private async Task TryProcessSetApiBaseUrlAsync(
+        string hostname,
+        string? group,
+        string? pendingUrl,
+        CancellationToken ct)
+    {
+        const string command = RemoteMachineCommands.SetApiBaseUrl;
+        if (_executedPendingCommands.Contains(command))
+            return;
+
+        var ok = ApiBaseUrlHelper.TryApply(pendingUrl, logger, out var detail, out var scheduleRestart);
+        RecordCommandReport(command, ok, detail);
+        if (!ok)
+            return;
+
+        _executedPendingCommands.Add(command);
+        lock (_commandsToAck)
+        {
+            if (!_commandsToAck.Contains(command, StringComparer.OrdinalIgnoreCase))
+                _commandsToAck.Add(command);
+        }
+
+        // Flush ack before service restart so the API clears PendingApiBaseUrl.
+        try
+        {
+            await FlushAsync(hostname, group, ct);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "SetApiBaseUrl: flush before restart failed (will still restart)");
+        }
+
+        if (scheduleRestart
+            && ClientMaintenanceHelper.TryExecuteCommand(RemoteMachineCommands.RestartAgent, logger, out var restartDetail))
+        {
+            RecordCommandReport(RemoteMachineCommands.RestartAgent, success: true, restartDetail);
+        }
+        else if (scheduleRestart)
+        {
+            logger.LogWarning("SetApiBaseUrl wrote appsettings but RestartAgent failed — restart HeimdallAgent manually");
+        }
+    }
+
     private void ProcessPendingCommands(IReadOnlyList<string> commands)
     {
         if (commands.Count == 0)
@@ -618,12 +1037,25 @@ public sealed class Worker(
             if (_executedPendingCommands.Contains(command))
                 continue;
 
-            // Handled asynchronously via PendingClientUpdate payload
-            if (string.Equals(command, RemoteMachineCommands.UpdateClient, StringComparison.OrdinalIgnoreCase))
+            // Handled asynchronously via PendingClientUpdate / deposit / PendingApiBaseUrl helpers
+            if (string.Equals(command, RemoteMachineCommands.UpdateClient, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(command, RemoteMachineCommands.DepositClientPack, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(command, RemoteMachineCommands.SetApiBaseUrl, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            if (TermServiceHelper.TryExecuteCommand(command, logger, out var detail))
+            if (TermServiceHelper.TryExecuteCommand(command, logger, out var detail)
+                || TuflowRunHelper.TryExecuteCommand(command, logger, out detail)
+                || ClientMaintenanceHelper.TryExecuteCommand(command, logger, out detail))
             {
+                // Cleanup / Restart skipped because UpdateClient or durable install.lock is held — keep pending.
+                if ((string.Equals(command, RemoteMachineCommands.CleanupClientStaging, StringComparison.OrdinalIgnoreCase)
+                     || string.Equals(command, RemoteMachineCommands.RestartAgent, StringComparison.OrdinalIgnoreCase))
+                    && detail.Contains("Skipped:", StringComparison.OrdinalIgnoreCase))
+                {
+                    RecordCommandReport(command, success: false, detail);
+                    continue;
+                }
+
                 _executedPendingCommands.Add(command);
                 lock (_commandsToAck)
                 {
@@ -634,7 +1066,10 @@ public sealed class Worker(
             }
             else
             {
-                if (TuflowRunHelper.TryExecuteCommand(command, logger, out detail))
+                logger.LogWarning("Pending command failed: {Command} — {Detail}", command, detail);
+                RecordCommandReport(command, success: false, detail);
+                // Ack unknown commands so old agents do not retry forever with the same error.
+                if (detail.Contains("Unknown command", StringComparison.OrdinalIgnoreCase))
                 {
                     _executedPendingCommands.Add(command);
                     lock (_commandsToAck)
@@ -642,12 +1077,6 @@ public sealed class Worker(
                         if (!_commandsToAck.Contains(command, StringComparer.OrdinalIgnoreCase))
                             _commandsToAck.Add(command);
                     }
-                    RecordCommandReport(command, success: true, detail);
-                }
-                else
-                {
-                    logger.LogWarning("Pending command failed: {Command} — {Detail}", command, detail);
-                    RecordCommandReport(command, success: false, detail);
                 }
             }
         }
@@ -679,21 +1108,26 @@ public sealed class Worker(
         }
     }
 
+    private static long ResolveQueueMaxBytes(IConfiguration configuration)
+    {
+        var mb = configuration.GetValue("Heimdall:OfflineQueue:MaxBytesMb", 0);
+        if (mb > 0)
+            return (long)mb * 1024 * 1024;
+        return OfflineQueue.DefaultMaxBytes;
+    }
+
+    private static int ResolveQueueMaxRetentionDays(IConfiguration configuration) =>
+        Math.Max(1, configuration.GetValue("Heimdall:OfflineQueue:MaxRetentionDays", OfflineQueue.DefaultMaxRetentionDays));
+
     private static AgentConfigDto DefaultConfig() => new()
     {
         SampleIntervalSeconds = 30,
         UploadIntervalSeconds = 60,
         ConfigRefreshSeconds = 300,
-        IncludeProcesses = ["Revit", "acad", "EXCEL", "chrome", "msedge"],
+        // Offline fallback: empty include until API config arrives (App lists drive tracking).
+        IncludeProcesses = [],
         ExcludeProcesses = ["Idle", "System", "svchost"],
-        KnownApps =
-        [
-            new KnownAppDto { DisplayName = "Revit", ProcessName = "Revit" },
-            new KnownAppDto { DisplayName = "AutoCAD", ProcessName = "acad" },
-            new KnownAppDto { DisplayName = "Remote Desktop (mstsc)", ProcessName = "mstsc" },
-            new KnownAppDto { DisplayName = "Remote Desktop (msrdc)", ProcessName = "msrdc" },
-            new KnownAppDto { DisplayName = "Remote Desktop (msrdcw)", ProcessName = "msrdcw" }
-        ]
+        KnownApps = []
     };
 }
 

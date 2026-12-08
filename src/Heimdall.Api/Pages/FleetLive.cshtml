@@ -1,153 +1,542 @@
 @page
 @model FleetLiveModel
 @using Heimdall.Api.Services
+@using Heimdall.Shared.Contracts
 @{
     ViewData["Title"] = "Live";
+    ViewData["HelpFragment"] = "fleet-live";
     var isPartial = OpsPartial.IsPartial(ViewContext.HttpContext.Request);
     if (isPartial)
         Layout = null;
+
+    void RenderLiveTableHeaders()
+    {
+        <tr>
+            <th class="hd-col-host hd-th-tip" data-sort="text" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="Friendly name when set, otherwise hostname. Rose gold link; orange halo when agent is offline (no check-in in ~60 seconds). Hostname and IP show underneath when a friendly name is used. Click to sort.">Machine</th>
+            <th class="hd-col-user hd-th-tip" data-sort="text" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="Workload user: prefer TUFLOW behaviour-run / non-ops session over a transient ops.* console fixer. Green = active session; rose gold = disconnected. Empty when no better signal exists. Click to sort.">User</th>
+            <th class="hd-th-tip" data-sort="num" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="Detected run: HH:mm on top, dd/MM under (green = launch, red = stop — stop time stays until the next run starts). Elevated = CPU &gt; @TuflowBehaviourDefaults.CpuPercentThreshold.ToString("0")% or GPU &gt; @TuflowBehaviourDefaults.GpuPercentThreshold.ToString("0")% for @TuflowBehaviourDefaults.ConfirmIntervals samples. Otherwise Active/Idle/N/A from busy thresholds. Click to sort.">Active</th>
+            <th class="hd-th-tip" data-sort="num" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="GPU utilisation from the latest ~30s sample. Can exceed 100% when Windows GPU Engine counters are summed across engines. Click to sort.">GPU %</th>
+            <th class="hd-th-tip" data-sort="num" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="CPU utilisation from the latest ~30s sample. Click to sort.">CPU %</th>
+            <th class="hd-th-tip" data-sort="num" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="GPU memory in use on the latest sample (auto-scaled KB/MB/GB). Click to sort.">GPU mem</th>
+            <th class="hd-th-tip" data-sort="num" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="System RAM in use on the latest sample (auto-scaled KB/MB/GB). Click to sort.">RAM</th>
+            <th class="hd-th-tip" data-sort="num" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="Disk read rate from the latest sample (auto-scaled KB/s–TB/s). Click to sort.">Disk R</th>
+            <th class="hd-th-tip" data-sort="num" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="Disk write rate from the latest sample (auto-scaled KB/s–TB/s). Click to sort.">Disk W</th>
+            <th class="hd-th-tip" data-sort="num" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="Network receive (inbound) rate from the latest sample. Click to sort.">Net Rx</th>
+            <th class="hd-th-tip" data-sort="num" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="Network transmit (outbound) rate from the latest sample. Click to sort.">Net Tx</th>
+            <th class="hd-th-tip" data-sort="num" data-default-desc scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="Hours today with TUFLOW detected, from ~30s samples (sum of sample intervals while TUFLOW was running). Click to sort.">Today runtime</th>
+            <th class="hd-th-tip" data-sort="num" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="Hours today counted as Active while TUFLOW was running (same busy thresholds as the Active column). Click to sort.">Today active</th>
+            <th class="hd-th-tip" data-sort="num" scope="col"
+                data-bs-toggle="tooltip" data-bs-placement="bottom" data-bs-custom-class="hd-th-tooltip"
+                title="GPU-hours today from samples: Σ (GPU% ÷ 100 × interval hours). Can exceed wall-clock hours when GPU% is over 100. Click to sort.">Today GPU h</th>
+        </tr>
+    }
+
+    async Task RenderLiveRow(FleetDashboardService.LiveFleetRow r)
+    {
+        var liveUser = UsernameDisplay.Format(r.Username);
+        var statusLabel = HistoricalDashboardModel.ActiveColumnLabel(r);
+        var statusClass = HistoricalDashboardModel.ActiveColumnCssClass(r);
+        var statusTitle = HistoricalDashboardModel.ActiveColumnTitle(r);
+        var hasActiveStamp = HistoricalDashboardModel.TryGetActiveStamp(r, out var activeStamp);
+        var hasFriendly = !string.IsNullOrWhiteSpace(r.FriendlyName);
+        var offline = r.LastSeenUtc < DateTimeOffset.UtcNow.Add(-RemoteMachineService.OnlineWindow);
+        var checkInLabel = HistoricalDashboardModel.FormatContact(r.LastSeenUtc);
+        var userSessionClass = r.SessionState switch
+        {
+            SessionState.Active => "hd-live-user-active",
+            SessionState.Disconnected => "hd-live-user-disc",
+            _ => null
+        };
+        <tr data-machine-id="@r.MachineId">
+            <td class="hd-col-host" data-sort-value="@r.DisplayName" data-live="host" title="@(offline ? $"Last agent check-in: {checkInLabel} (offline)" : r.Hostname)">
+                <a class="hd-live-host @(offline ? "hd-live-host-offline" : null)" asp-page="/Machine" asp-route-hostname="@r.Hostname" asp-route-range="1d" title="@(offline ? $"Last agent check-in: {checkInLabel}" : r.Hostname)">@r.DisplayName</a>
+                @if (hasFriendly)
+                {
+                    <div class="hd-live-hostname text-secondary small">@r.Hostname</div>
+                }
+                @if (!string.IsNullOrWhiteSpace(r.LastIp))
+                {
+                    <div class="hd-live-ip small">@r.LastIp</div>
+                }
+            </td>
+            <td class="hd-col-user" data-sort-value="@liveUser" data-live="user">
+                @if (!string.IsNullOrWhiteSpace(liveUser))
+                {
+                    var userTitle = r.SessionState switch
+                    {
+                        SessionState.Active => $"{liveUser} — Active session",
+                        SessionState.Disconnected => $"{liveUser} — Disconnected session",
+                        _ => liveUser
+                    };
+                    <a class="@userSessionClass" asp-page="/User" asp-route-username="@liveUser" asp-route-range="1d"
+                       title="@userTitle" aria-label="@userTitle">@liveUser</a>
+                }
+                else
+                {
+                    <span>—</span>
+                }
+            </td>
+            <td class="hd-col-active" data-sort-value="@HistoricalDashboardModel.ActiveColumnSortValue(r)" data-live="status">
+                @if (hasActiveStamp)
+                {
+                    <span class="hd-active-stamp hd-status-text @activeStamp.CssClass" title="@statusTitle">
+                        <span class="hd-active-stamp-time">@activeStamp.Time</span>
+                        <span class="hd-active-stamp-date">@activeStamp.Date</span>
+                    </span>
+                }
+                else if (statusLabel == "N/A")
+                {
+                    <span class="text-secondary" title="@statusTitle">N/A</span>
+                }
+                else if (statusLabel != "—")
+                {
+                    <span class="hd-status-text @statusClass" title="@statusTitle">@statusLabel</span>
+                }
+                else
+                {
+                    <span class="text-secondary">—</span>
+                }
+            </td>
+            <td class="hd-live-metric" data-sort-value="@(r.GpuPercent ?? -1)" data-live="gpu">@HistoricalDashboardModel.FormatGauge(r.GpuPercent)</td>
+            <td class="hd-live-metric" data-sort-value="@(r.CpuPercent ?? -1)" data-live="cpu">@HistoricalDashboardModel.FormatGauge(r.CpuPercent)</td>
+            <td class="hd-live-metric" data-sort-value="@(r.GpuMemoryUsedMb ?? -1)" data-live="gpumem">@HistoricalDashboardModel.FormatDataFromMb(r.GpuMemoryUsedMb)</td>
+            <td class="hd-live-metric" data-sort-value="@(r.RamUsedMb ?? -1)" data-live="ram">@HistoricalDashboardModel.FormatDataFromMb(r.RamUsedMb)</td>
+            <td class="hd-live-metric" data-sort-value="@(r.DiskReadMBps ?? -1)" data-live="diskr">@HistoricalDashboardModel.FormatDataRateFromMBps(r.DiskReadMBps)</td>
+            <td class="hd-live-metric" data-sort-value="@(r.DiskWriteMBps ?? -1)" data-live="diskw">@HistoricalDashboardModel.FormatDataRateFromMBps(r.DiskWriteMBps)</td>
+            <td class="hd-live-metric" data-sort-value="@(r.NetworkInMBps ?? -1)" data-live="netin">@HistoricalDashboardModel.FormatDataRateFromMBps(r.NetworkInMBps)</td>
+            <td class="hd-live-metric" data-sort-value="@(r.NetworkOutMBps ?? -1)" data-live="netout">@HistoricalDashboardModel.FormatDataRateFromMBps(r.NetworkOutMBps)</td>
+            <td class="hd-live-metric" data-sort-value="@r.TodayRuntimeHours" data-live="runtime">@(HistoricalDashboardModel.FormatHours(r.TodayRuntimeHours) + "\u00A0h")</td>
+            <td class="hd-live-metric" data-sort-value="@r.TodayActiveHours" data-live="activeh">@(HistoricalDashboardModel.FormatHours(r.TodayActiveHours) + "\u00A0h")</td>
+            <td class="hd-live-metric" data-sort-value="@r.TodayGpuHours" data-live="gpuh">@(HistoricalDashboardModel.FormatHours(r.TodayGpuHours) + "\u00A0h")</td>
+        </tr>
+    }
 }
 
 @if (!isPartial)
 {
-    <div class="d-flex justify-content-between align-items-start flex-wrap gap-2 mb-2">
-        <h1 class="hd-title mb-1">Live</h1>
-        <a class="btn btn-ghost btn-sm" asp-page="/Help" asp-fragment="fleet-live">Help</a>
-    </div>
+    <h1 class="hd-title mb-2">Live</h1>
 }
 
-<div class="d-flex flex-wrap gap-2 align-items-end mb-3">
-    <form method="get" class="d-flex flex-wrap gap-2 align-items-end" id="fleet-live-filter-form" action="/FleetLive">
-        <input type="hidden" name="partial" value="1" />
+<div id="fleet-live-root" data-fleet-live-root>
+    <div class="d-flex flex-wrap gap-2 align-items-end mb-3">
         <div>
-            <label class="form-label small mb-1" for="fleet-live-q">Search</label>
-            <input class="form-control form-control-sm" id="fleet-live-q" name="q" value="@Model.Q" placeholder="User or machine" />
-        </div>
-        <div>
-            <label class="form-label small mb-1" for="fleet-live-status">Status</label>
-            <select class="form-select form-select-sm" id="fleet-live-status" name="statusFilter" onchange="this.form.submit()">
-                @if (Model.StatusFilter == "all")
+            <label class="form-label small mb-1" for="fleet-live-view-mode">View</label>
+            <select class="form-select form-select-sm" id="fleet-live-view-mode" style="min-width:10rem" data-fleet-live-view>
+                <option value="by-group" selected>By Group</option>
+                <option value="ungrouped">Ungrouped</option>
+                @foreach (var teamSec in Model.Sections)
                 {
-                    <option value="all" selected>All</option>
-                }
-                else
-                {
-                    <option value="all">All</option>
-                }
-                @if (Model.StatusFilter == "active")
-                {
-                    <option value="active" selected>Active</option>
-                }
-                else
-                {
-                    <option value="active">Active</option>
-                }
-                @if (Model.StatusFilter == "idle")
-                {
-                    <option value="idle" selected>Idle</option>
-                }
-                else
-                {
-                    <option value="idle">Idle</option>
-                }
-                @if (Model.StatusFilter is "notrunning" or "not-running")
-                {
-                    <option value="notrunning" selected>Not Running</option>
-                }
-                else
-                {
-                    <option value="notrunning">Not Running</option>
+                    <option value="group:@(teamSec.TeamName)">@(teamSec.TeamName)</option>
                 }
             </select>
         </div>
-        <button type="submit" class="hd-btn hd-btn-silver hd-btn-sm">Apply</button>
-    </form>
-    <span class="text-secondary small ms-auto">@Model.MachineCount machines · auto-refresh 30s</span>
-</div>
+        <form method="get" class="d-flex flex-wrap gap-2 align-items-end" id="fleet-live-filter-form" action="/FleetLive" data-fleet-live-filter>
+            <input type="hidden" name="partial" value="1" />
+            <div>
+                <label class="form-label small mb-1" for="fleet-live-q">Search</label>
+                <input class="form-control form-control-sm" id="fleet-live-q" name="q" value="@Model.Q" placeholder="User, machine, or team" />
+            </div>
+            <div>
+                <label class="form-label small mb-1" for="fleet-live-status">Status</label>
+                <select class="form-select form-select-sm" id="fleet-live-status" name="statusFilter" onchange="this.form.requestSubmit()">
+                    @if (Model.StatusFilter == "all")
+                    {
+                        <option value="all" selected>All</option>
+                    }
+                    else
+                    {
+                        <option value="all">All</option>
+                    }
+                    @if (Model.StatusFilter == "active")
+                    {
+                        <option value="active" selected>Active</option>
+                    }
+                    else
+                    {
+                        <option value="active">Active</option>
+                    }
+                    @if (Model.StatusFilter == "idle")
+                    {
+                        <option value="idle" selected>Idle</option>
+                    }
+                    else
+                    {
+                        <option value="idle">Idle</option>
+                    }
+                    @if (Model.StatusFilter is "notrunning" or "not-running" or "na" or "n/a")
+                    {
+                        <option value="notrunning" selected>N/A</option>
+                    }
+                    else
+                    {
+                        <option value="notrunning">N/A</option>
+                    }
+                </select>
+            </div>
+            <button type="submit" class="hd-btn hd-btn-silver hd-btn-sm">Apply</button>
+        </form>
+        <span class="hd-live-meta ms-auto align-self-center" data-live="meta"
+              data-filtered="@Model.FilteredLiveRows.Count" data-total="@Model.MachineCount">
+            <span data-live-meta-count>@Model.FilteredLiveRows.Count / @Model.MachineCount machines</span>
+            <span class="hd-live-meta-sep" aria-hidden="true">·</span>
+            <span data-live-meta-ok hidden>Update completed successfully.</span>
+            <span class="hd-live-meta-sep" data-live-meta-ok-sep aria-hidden="true" hidden>·</span>
+            <span data-live-meta-countdown>Next update in 30s</span>
+        </span>
+    </div>
 
-<div class="hd-panel hd-live-fleet-panel">
+    <div id="fleet-live-groups" data-fleet-live-groups>
     @if (Model.MachineCount == 0)
     {
-        <p class="text-secondary mb-0">No machines in the estate yet. Agents appear here after their first heartbeat.</p>
+        <div class="hd-panel hd-live-fleet-panel">
+            <p class="text-secondary mb-0">No machines in the estate yet. Agents appear here after their first heartbeat.</p>
+        </div>
+    }
+    else if (Model.FilteredLiveRows.Count == 0)
+    {
+        <div class="hd-panel hd-live-fleet-panel">
+            <p class="text-secondary mb-0">No rows match the current filter.</p>
+        </div>
     }
     else
     {
-        <table class="hd-table hd-live-fleet-table hd-sortable" id="fleet-live-table">
-            <thead>
-                <tr>
-                    <th class="hd-col-host" data-sort="text">Machine</th>
-                    <th class="hd-col-user" data-sort="text">User</th>
-                    <th data-sort="text">TUFLOW</th>
-                    <th data-sort="text">Active / Idle</th>
-                    <th data-sort="num">GPU %</th>
-                    <th data-sort="num">CPU %</th>
-                    <th data-sort="num">GPU mem</th>
-                    <th data-sort="num">RAM GB</th>
-                    <th data-sort="num">Disk R MB/s</th>
-                    <th data-sort="num">Disk W MB/s</th>
-                    <th data-sort="num">Net In MB/s</th>
-                    <th data-sort="num">Net Out MB/s</th>
-                    <th data-sort="num" data-default-desc>Today runtime</th>
-                    <th data-sort="num">Today active</th>
-                    <th data-sort="num">Today GPU h</th>
-                    <th class="hd-col-checkin" data-sort="date">Last check-in</th>
-                </tr>
-            </thead>
-            <tbody>
-            @if (Model.FilteredLiveRows.Count == 0)
-            {
-                <tr><td colspan="16">No rows match the current filter.</td></tr>
-            }
-            @foreach (var r in Model.FilteredLiveRows)
-            {
-                <tr>
-                    <td class="hd-col-host" data-sort-value="@r.Hostname">
-                        <a class="hd-live-host" asp-page="/Machine" asp-route-id="@r.MachineId">@r.Hostname</a>
-                        @if (!string.IsNullOrWhiteSpace(r.LastIp))
+        <div id="fleet-live-by-group" class="hd-machines-groups">
+        @foreach (var teamSection in Model.Sections)
+        {
+            <section class="hd-panel hd-machines-group mb-3" data-machines-group="@teamSection.TeamName">
+                <h2 class="hd-team-name">@teamSection.TeamName</h2>
+                <div class="hd-machines-panel">
+                    <table class="hd-table hd-live-fleet-table hd-sortable">
+                        <thead>
+                            @{ RenderLiveTableHeaders(); }
+                        </thead>
+                        <tbody>
+                        @foreach (var r in teamSection.Machines)
                         {
-                            <div class="hd-live-ip text-secondary small">@r.LastIp</div>
+                            await RenderLiveRow(r);
                         }
-                    </td>
-                    <td class="hd-col-user" data-sort-value="@UsernameDisplay.Format(r.Username)">@UsernameDisplay.FormatOrDash(r.Username)</td>
-                    <td data-sort-value="@(r.TuflowRunning ? "Y" : "N")">@(r.TuflowRunning ? "Y" : "N")</td>
-                    <td data-sort-value="@HistoricalDashboardModel.ActiveIdleLabel(r.Status)">
-                        @if (r.Status is FleetDashboardService.FleetStatus.Active or FleetDashboardService.FleetStatus.Idle)
-                        {
-                            <span class="badge-pill @HistoricalDashboardModel.StatusBadgeClass(r.Status)">
-                                @HistoricalDashboardModel.ActiveIdleLabel(r.Status)
-                            </span>
-                        }
-                        else
-                        {
-                            <span class="text-secondary">—</span>
-                        }
-                    </td>
-                    <td data-sort-value="@(r.GpuPercent ?? -1)">@HistoricalDashboardModel.FormatGauge(r.GpuPercent)</td>
-                    <td data-sort-value="@(r.CpuPercent ?? -1)">@HistoricalDashboardModel.FormatGauge(r.CpuPercent)</td>
-                    <td data-sort-value="@(r.GpuMemoryUsedMb ?? -1)">@HistoricalDashboardModel.FormatMb(r.GpuMemoryUsedMb)</td>
-                    <td data-sort-value="@(r.RamUsedMb ?? -1)">@HistoricalDashboardModel.FormatRamGb(r.RamUsedMb)</td>
-                    <td data-sort-value="@(r.DiskReadMBps ?? -1)">@HistoricalDashboardModel.FormatMBps(r.DiskReadMBps)</td>
-                    <td data-sort-value="@(r.DiskWriteMBps ?? -1)">@HistoricalDashboardModel.FormatMBps(r.DiskWriteMBps)</td>
-                    <td data-sort-value="@(r.NetworkInMBps ?? -1)">@HistoricalDashboardModel.FormatMBps(r.NetworkInMBps)</td>
-                    <td data-sort-value="@(r.NetworkOutMBps ?? -1)">@HistoricalDashboardModel.FormatMBps(r.NetworkOutMBps)</td>
-                    <td data-sort-value="@r.TodayRuntimeHours">@HistoricalDashboardModel.FormatHours(r.TodayRuntimeHours) h</td>
-                    <td data-sort-value="@r.TodayActiveHours">@HistoricalDashboardModel.FormatHours(r.TodayActiveHours) h</td>
-                    <td data-sort-value="@r.TodayGpuHours">@HistoricalDashboardModel.FormatHours(r.TodayGpuHours)</td>
-                    <td data-sort-value="@(r.LastSampleUtc?.ToUnixTimeSeconds() ?? 0)">
-                        @HistoricalDashboardModel.FormatContact(r.LastSampleUtc ?? r.LastSeenUtc)
-                    </td>
-                </tr>
-            }
-            </tbody>
-        </table>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        }
+        </div>
+
+        <div id="fleet-live-ungrouped" class="hd-panel hd-live-fleet-panel d-none">
+            <table class="hd-table hd-live-fleet-table hd-sortable">
+                <thead>
+                    @{ RenderLiveTableHeaders(); }
+                </thead>
+                <tbody>
+                @foreach (var teamSection in Model.Sections)
+                {
+                    foreach (var r in teamSection.Machines)
+                    {
+                        await RenderLiveRow(r);
+                    }
+                }
+                </tbody>
+            </table>
+        </div>
     }
+    </div>
 </div>
 
 <script src="~/js/hd-table.js" asp-append-version="true"></script>
 <script>
-    if (window.HeimdallTable) {
-        HeimdallTable.initSort(document);
-        HeimdallTable.initTextFilter(document);
+(() => {
+  const root = document.querySelector('[data-fleet-live-root]');
+  if (!root || root.dataset.fleetLiveBound === '1') return;
+  root.dataset.fleetLiveBound = '1';
+
+  function initHeaderTooltips(scope) {
+    if (!window.bootstrap?.Tooltip) return;
+    (scope || root).querySelectorAll('.hd-live-fleet-table thead th[data-bs-toggle="tooltip"]').forEach((el) => {
+      bootstrap.Tooltip.getOrCreateInstance(el, {
+        container: 'body',
+        trigger: 'hover focus',
+        delay: { show: 150, hide: 50 }
+      });
+    });
+  }
+
+  if (window.HeimdallTable) {
+    HeimdallTable.initSort(root);
+    HeimdallTable.initTextFilter(root);
+  }
+  initHeaderTooltips(root);
+
+  const form = root.querySelector('[data-fleet-live-filter]');
+  const viewSelect = root.querySelector('[data-fleet-live-view]');
+  let currentView = 'by-group';
+
+  function applyView(mode) {
+    currentView = mode || 'by-group';
+    if (viewSelect && viewSelect.value !== currentView) {
+      const opt = [...viewSelect.options].find((o) => o.value === currentView);
+      if (opt) viewSelect.value = currentView;
+      else currentView = 'by-group';
     }
-    setTimeout(function () { location.reload(); }, 30000);
+
+    const byGroup = root.querySelector('#fleet-live-by-group');
+    const ungrouped = root.querySelector('#fleet-live-ungrouped');
+    if (!byGroup && !ungrouped) return;
+
+    if (currentView === 'ungrouped') {
+      byGroup?.classList.add('d-none');
+      ungrouped?.classList.remove('d-none');
+      return;
+    }
+
+    ungrouped?.classList.add('d-none');
+    byGroup?.classList.remove('d-none');
+
+    const wantGroup = currentView.startsWith('group:') ? currentView.slice('group:'.length) : null;
+    byGroup?.querySelectorAll('[data-machines-group]').forEach((section) => {
+      const name = section.getAttribute('data-machines-group') || '';
+      section.classList.toggle('d-none', !!(wantGroup && name !== wantGroup));
+    });
+  }
+
+  if (viewSelect) {
+    viewSelect.addEventListener('change', () => {
+      applyView(viewSelect.value);
+      try {
+        sessionStorage.setItem('hd-fleet-live-view:' + location.pathname, viewSelect.value);
+      } catch { /* ignore */ }
+    });
+  }
+  try {
+    const savedView = sessionStorage.getItem('hd-fleet-live-view:' + location.pathname);
+    applyView(savedView || viewSelect?.value || 'by-group');
+  } catch {
+    applyView(viewSelect?.value || 'by-group');
+  }
+
+  function buildUrl() {
+    const params = new URLSearchParams();
+    params.set('partial', '1');
+    if (form) {
+      const q = form.querySelector('[name="q"]');
+      const status = form.querySelector('[name="statusFilter"]');
+      if (q && q.value) params.set('q', q.value);
+      if (status && status.value) params.set('statusFilter', status.value);
+    }
+    return '/FleetLive?' + params.toString();
+  }
+
+  function syncViewOptions(nextRoot) {
+    if (!viewSelect) return;
+    const nextSelect = nextRoot.querySelector('[data-fleet-live-view]');
+    if (!nextSelect) return;
+    const prev = currentView;
+    viewSelect.innerHTML = nextSelect.innerHTML;
+    const stillThere = [...viewSelect.options].some((o) => o.value === prev);
+    currentView = stillThere ? prev : 'by-group';
+    viewSelect.value = currentView;
+  }
+
+  function patchRows(scopeOld, scopeNew) {
+    scopeNew.querySelectorAll('tr[data-machine-id]').forEach((newRow) => {
+      const id = newRow.getAttribute('data-machine-id');
+      scopeOld.querySelectorAll('tr[data-machine-id="' + id + '"]').forEach((oldRow) => {
+        newRow.querySelectorAll('[data-live]').forEach((newCell) => {
+          const key = newCell.getAttribute('data-live');
+          if (!key || key === 'host') return;
+          const oldCell = oldRow.querySelector('[data-live="' + key + '"]');
+          if (!oldCell) return;
+          if (oldCell.innerHTML !== newCell.innerHTML) oldCell.innerHTML = newCell.innerHTML;
+          if (newCell.hasAttribute('data-sort-value'))
+            oldCell.setAttribute('data-sort-value', newCell.getAttribute('data-sort-value'));
+        });
+        const newHost = newRow.querySelector('[data-live="host"]');
+        const oldHost = oldRow.querySelector('[data-live="host"]');
+        if (oldHost && newHost) {
+          const newLink = newHost.querySelector('.hd-live-host');
+          const oldLink = oldHost.querySelector('.hd-live-host');
+          if (newLink && oldLink) {
+            if (oldLink.textContent !== newLink.textContent) oldLink.textContent = newLink.textContent;
+            if (newLink.getAttribute('href') && oldLink.getAttribute('href') !== newLink.getAttribute('href'))
+              oldLink.setAttribute('href', newLink.getAttribute('href'));
+            oldLink.classList.toggle('hd-live-host-offline', newLink.classList.contains('hd-live-host-offline'));
+            oldLink.classList.toggle('hd-live-host-stale', newLink.classList.contains('hd-live-host-stale'));
+            if (newLink.hasAttribute('title')) oldLink.title = newLink.title;
+          }
+          const newHn = newHost.querySelector('.hd-live-hostname');
+          const oldHn = oldHost.querySelector('.hd-live-hostname');
+          if (newHn && oldHn) oldHn.textContent = newHn.textContent;
+          else if (newHn && !oldHn) oldHost.insertBefore(newHn.cloneNode(true), oldHost.querySelector('.hd-live-ip'));
+          else if (!newHn && oldHn) oldHn.remove();
+          const newIp = newHost.querySelector('.hd-live-ip');
+          const oldIp = oldHost.querySelector('.hd-live-ip');
+          if (newIp && oldIp) oldIp.textContent = newIp.textContent;
+          else if (newIp && !oldIp) oldHost.appendChild(newIp.cloneNode(true));
+          else if (!newIp && oldIp) oldIp.remove();
+          if (newHost.hasAttribute('data-sort-value'))
+            oldHost.setAttribute('data-sort-value', newHost.getAttribute('data-sort-value'));
+        }
+      });
+    });
+  }
+
+  function patchFromHtml(html) {
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const nextRoot = doc.querySelector('[data-fleet-live-root]');
+    if (!nextRoot) return false;
+
+    const metaNew = nextRoot.querySelector('[data-live="meta"]');
+    if (metaNew) {
+      const filtered = metaNew.getAttribute('data-filtered');
+      const total = metaNew.getAttribute('data-total');
+      if (filtered != null && total != null) updateMetaCount(filtered, total);
+    }
+
+    syncViewOptions(nextRoot);
+
+    const groupsOld = root.querySelector('[data-fleet-live-groups]');
+    const groupsNew = nextRoot.querySelector('[data-fleet-live-groups]');
+    if (!groupsOld || !groupsNew) return false;
+
+    const oldGroups = [...groupsOld.querySelectorAll('[data-machines-group]')].map((el) => el.getAttribute('data-machines-group'));
+    const newGroups = [...groupsNew.querySelectorAll('[data-machines-group]')].map((el) => el.getAttribute('data-machines-group'));
+    const structureSame =
+      oldGroups.length === newGroups.length &&
+      oldGroups.every((g, i) => g === newGroups[i]) &&
+      groupsOld.querySelectorAll('#fleet-live-by-group tr[data-machine-id]').length ===
+        groupsNew.querySelectorAll('#fleet-live-by-group tr[data-machine-id]').length;
+
+    if (!structureSame) {
+      groupsOld.innerHTML = groupsNew.innerHTML;
+      if (window.HeimdallTable) {
+        HeimdallTable.initSort(groupsOld);
+        groupsOld.querySelectorAll('table.hd-sortable').forEach((t) => HeimdallTable.restoreSort(t));
+      }
+      initHeaderTooltips(groupsOld);
+      applyView(currentView);
+      return true;
+    }
+
+    patchRows(groupsOld, groupsNew);
+    if (window.HeimdallTable) {
+      groupsOld.querySelectorAll('table.hd-sortable').forEach((t) => HeimdallTable.restoreSort(t));
+    }
+    applyView(currentView);
+    return true;
+  }
+
+  const REFRESH_MS = 30000;
+  const UPDATE_OK_HOLD_MS = 5000;
+  let timer = null;
+  let countdownTimer = null;
+  let okHideTimer = null;
+  let nextRefreshAt = Date.now() + REFRESH_MS;
+  let refreshing = false;
+
+  function updateMetaCount(filtered, total) {
+    const meta = root.querySelector('[data-live="meta"]');
+    if (!meta) return;
+    meta.setAttribute('data-filtered', String(filtered));
+    meta.setAttribute('data-total', String(total));
+    const el = meta.querySelector('[data-live-meta-count]');
+    if (el) el.textContent = filtered + ' / ' + total + ' machines';
+  }
+
+  function updateMetaCountdown() {
+    const el = root.querySelector('[data-live-meta-countdown]');
+    if (!el) return;
+    const remaining = Math.max(0, Math.ceil((nextRefreshAt - Date.now()) / 1000));
+    el.textContent = 'Next update in ' + remaining + 's';
+  }
+
+  function showUpdateOk() {
+    const ok = root.querySelector('[data-live-meta-ok]');
+    const sep = root.querySelector('[data-live-meta-ok-sep]');
+    if (!ok) return;
+    ok.hidden = false;
+    if (sep) sep.hidden = false;
+    if (okHideTimer) clearTimeout(okHideTimer);
+    okHideTimer = setTimeout(() => {
+      ok.hidden = true;
+      if (sep) sep.hidden = true;
+    }, UPDATE_OK_HOLD_MS);
+  }
+
+  function resetCountdown() {
+    nextRefreshAt = Date.now() + REFRESH_MS;
+    updateMetaCountdown();
+  }
+
+  async function softRefresh() {
+    if (refreshing || document.hidden) return;
+    refreshing = true;
+    try {
+      const res = await fetch(buildUrl(), {
+        credentials: 'same-origin',
+        headers: {
+          'X-Fleet-Partial': '1',
+          'X-Ops-Partial': '1',
+          Accept: 'text/html'
+        }
+      });
+      if (!res.ok) return;
+      const html = await res.text();
+      if (!patchFromHtml(html)) return;
+      if (window.HeimdallOpsTabs && typeof window.HeimdallOpsTabs.invalidate === 'function')
+        window.HeimdallOpsTabs.invalidate('live');
+      showUpdateOk();
+      resetCountdown();
+      schedule();
+    } catch (_) {
+      /* keep current numbers */
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function schedule() {
+    if (timer) clearInterval(timer);
+    timer = setInterval(softRefresh, REFRESH_MS);
+  }
+
+  if (form) {
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      softRefresh();
+    });
+  }
+
+  resetCountdown();
+  schedule();
+  if (countdownTimer) clearInterval(countdownTimer);
+  countdownTimer = setInterval(updateMetaCountdown, 1000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) softRefresh();
+  });
+})();
 </script>

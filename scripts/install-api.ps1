@@ -10,7 +10,12 @@ param(
     [string]$InstallDir = "$env:ProgramFiles\Heimdall\Api",
     [int]$Port = 5080,
     [string]$ApiKey = "heimdall-poc-key",
-    [switch]$NoPrompt
+    [switch]$NoPrompt,
+    # Keep existing Program Files appsettings.json (and siblings) when present.
+    [switch]$PreserveConfig,
+    # Register HeimdallApiHeal scheduled task + Windows service failure recovery (default on).
+    [bool]$EnableApiHealWatchdog = $true,
+    [switch]$DisableApiHealWatchdog
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,7 +30,115 @@ if (Test-Path -LiteralPath $timingHelper) {
     . $timingHelper
 }
 
-$script:InstallProgressTotalSteps = 9
+$script:InstallProgressTotalSteps = 11
+
+function Ensure-Dir([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    }
+}
+
+function Sync-ApiHealWatchdogFiles {
+    $srcHeal = Join-Path $PSScriptRoot "Heimdall-ApiHeal.ps1"
+    if (-not (Test-Path -LiteralPath $srcHeal)) {
+        Write-Log "ApiHeal script missing at $srcHeal" -Level ERROR
+        return $false
+    }
+    $destRoot = Join-Path $env:ProgramData "Heimdall\heal"
+    Ensure-Dir $destRoot
+    $destHeal = Join-Path $destRoot "Heimdall-ApiHeal.ps1"
+    Copy-Item -LiteralPath $srcHeal -Destination $destHeal -Force
+    return (Test-Path -LiteralPath $destHeal)
+}
+
+function Test-ApiHealWatchdogRegistered {
+    try {
+        $t = Get-ScheduledTask -TaskName "HeimdallApiHeal" -ErrorAction SilentlyContinue
+        return $null -ne $t
+    }
+    catch {
+        return $false
+    }
+}
+
+function Set-ScheduledTaskTriggerRepetition {
+    param(
+        [Parameter(Mandatory = $true)]
+        $Trigger,
+        [int]$IntervalMinutes = 5,
+        [int]$DurationDays = 3650
+    )
+    $interval = New-TimeSpan -Minutes $IntervalMinutes
+    $duration = New-TimeSpan -Days $DurationDays
+    if ($Trigger.PSObject.Properties.Match('RepetitionInterval').Count -gt 0) {
+        $Trigger.RepetitionInterval = $interval
+        if ($Trigger.PSObject.Properties.Match('RepetitionDuration').Count -gt 0) {
+            try { $Trigger.RepetitionDuration = $duration } catch { $Trigger.RepetitionDuration = [TimeSpan]::MaxValue }
+        }
+        return
+    }
+    if ($null -ne $Trigger.Repetition) {
+        $Trigger.Repetition.Interval = "PT${IntervalMinutes}M"
+        $Trigger.Repetition.Duration = "P${DurationDays}D"
+        $Trigger.Repetition.StopAtDurationEnd = $false
+        return
+    }
+    throw "Scheduled task trigger does not support repetition on this OS build"
+}
+
+function New-RepeatingScheduledTaskTrigger {
+    param(
+        [int]$IntervalMinutes = 5,
+        [int]$StartDelayMinutes = 1
+    )
+    $at = (Get-Date).AddMinutes($StartDelayMinutes)
+    foreach ($kind in @('Once', 'Daily')) {
+        try {
+            $trigger = if ($kind -eq 'Once') {
+                New-ScheduledTaskTrigger -Once -At $at
+            } else {
+                New-ScheduledTaskTrigger -Daily -At $at
+            }
+            Set-ScheduledTaskTriggerRepetition -Trigger $trigger -IntervalMinutes $IntervalMinutes
+            return $trigger
+        }
+        catch {
+            $last = $_
+        }
+    }
+    throw $last
+}
+
+function Register-ApiHealWatchdogTask {
+    param([int]$HealPort = 5080)
+    if (-not (Sync-ApiHealWatchdogFiles)) {
+        throw "Cannot register HeimdallApiHeal — heal script sync failed"
+    }
+    $healPs1 = Join-Path $env:ProgramData "Heimdall\heal\Heimdall-ApiHeal.ps1"
+    $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    if (-not (Test-Path -LiteralPath $psExe)) { $psExe = "powershell.exe" }
+    $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$healPs1`" -Port $HealPort"
+    $action = New-ScheduledTaskAction -Execute $psExe -Argument $arg
+    $triggerStartup = New-ScheduledTaskTrigger -AtStartup
+    try { $triggerStartup.Delay = "PT5M" } catch { }
+    $triggerInterval = New-RepeatingScheduledTaskTrigger -IntervalMinutes 5 -StartDelayMinutes 1
+    $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 1)
+    Register-ScheduledTask -TaskName "HeimdallApiHeal" -Action $action -Trigger @($triggerStartup, $triggerInterval) -Principal $principal -Settings $settings -Force | Out-Null
+    if (-not (Test-ApiHealWatchdogRegistered)) {
+        throw "Register-ScheduledTask reported success but HeimdallApiHeal not found"
+    }
+    Write-Log "Registered scheduled task HeimdallApiHeal (AtStartup+5m, every 5m)" -Level OK
+}
+
+function Configure-HeimdallApiFailureRecovery {
+    Write-Log "sc.exe failure HeimdallApi reset=86400 actions= restart/60000/restart/60000/restart/60000"
+    $out = & sc.exe failure HeimdallApi reset= 86400 actions= restart/60000/restart/60000/restart/60000 2>&1
+    $out | ForEach-Object { Write-Log "  $_" }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Log "sc.exe failure returned exit $LASTEXITCODE (non-fatal)" -Level WARN
+    }
+}
 
 function Write-Log {
     param(
@@ -308,6 +421,20 @@ try {
         Write-Log "Data dir: $dataDir"
     }
 
+    Invoke-Logged "Register heimdall-rdp protocol (one-click Connect)" {
+        $rdpLaunch = Join-Path $PSScriptRoot "Heimdall-LaunchRdp.vbs"
+        if (-not (Test-Path -LiteralPath $rdpLaunch)) {
+            Write-Log "Heimdall-LaunchRdp.vbs not next to installer - skipped" -Level WARN
+            return
+        }
+        $cscript = Join-Path $env:SystemRoot "System32\cscript.exe"
+        & $cscript //nologo $rdpLaunch /register
+        if ($LASTEXITCODE -ne 0) {
+            throw "heimdall-rdp registration failed (exit $LASTEXITCODE)"
+        }
+        Write-Log "Registered heimdall-rdp URL protocol (wscript) for mstsc launch"
+    }
+
     Invoke-Logged "Ensure install directory" {
         New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
         Write-Log "InstallDir: $InstallDir"
@@ -379,6 +506,17 @@ try {
 
     Invoke-Logged "Write appsettings.json" -ProgressStep 5 -ProgressLabel "Writing config" {
         $appsettings = Join-Path $InstallDir "appsettings.json"
+        if ($PreserveConfig -and (Test-Path -LiteralPath $appsettings)) {
+            Write-Log "PreserveConfig: keeping existing $appsettings" -Level OK
+            $mergeHelper = Join-Path $PSScriptRoot "Merge-HeimdallCodeMeterAppsettings.ps1"
+            if (Test-Path -LiteralPath $mergeHelper) {
+                . $mergeHelper
+                if (Merge-HeimdallCodeMeterAppsettings -AppSettingsPath $appsettings -EnableIfRuntimePresent) {
+                    Write-Log "Merged Heimdall:CodeMeter into preserved $appsettings" -Level OK
+                }
+            }
+            return
+        }
         $dbPath = Join-Path $env:ProgramData "Heimdall\heimdall.db"
         $sandboxDbPath = Join-Path $env:ProgramData "Heimdall\heimdall-dev.db"
         $json = @{
@@ -461,6 +599,7 @@ try {
         }
         $desc = & sc.exe description HeimdallApi "Heimdall ingest API and dashboard" 2>&1
         $desc | ForEach-Object { Write-Log "  $_" }
+        Configure-HeimdallApiFailureRecovery
     }
 
     Invoke-Logged "Start HeimdallApi" -ProgressStep 7 -ProgressLabel "Starting service" {
@@ -498,6 +637,25 @@ try {
         }
         catch {
             Write-Log "Health probe failed (service may still be starting): $($_.Exception.Message)" -Level WARN
+        }
+    }
+
+    $apiHealEnabled = $EnableApiHealWatchdog -and -not $DisableApiHealWatchdog
+    if ($apiHealEnabled) {
+        Write-Log ">>> Register ApiHeal watchdog" -Level STEP
+        try {
+            Register-ApiHealWatchdogTask -HealPort $Port
+            Write-Log "<<< Register ApiHeal watchdog - done" -Level OK
+        }
+        catch {
+            Write-Log "<<< Register ApiHeal watchdog - FAILED (non-fatal; sc.exe failure recovery is active): $($_.Exception.Message)" -Level WARN
+        }
+    }
+    else {
+        Write-Log "ApiHeal watchdog not requested (use -EnableApiHealWatchdog to register)" -Level INFO
+        if (Test-ApiHealWatchdogRegistered) {
+            Write-Log "HeimdallApiHeal task already registered — refreshing heal script only" -Level INFO
+            [void](Sync-ApiHealWatchdogFiles)
         }
     }
 

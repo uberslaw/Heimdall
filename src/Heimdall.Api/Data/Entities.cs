@@ -40,10 +40,21 @@ public class Machine
     /// <summary>When DiskVolumesJson was last refreshed (UTC).</summary>
     public DateTimeOffset? DiskVolumesUtc { get; set; }
 
+    /// <summary>Queued <see cref="Heimdall.Shared.Contracts.DiskUsageScanRequestDto"/> JSON for the agent.</summary>
+    public string? PendingDiskUsageScanJson { get; set; }
+    /// <summary>Last <see cref="Heimdall.Shared.Contracts.DiskUsageScanResultDto"/> JSON from the agent.</summary>
+    public string? DiskUsageScanJson { get; set; }
+    /// <summary>When DiskUsageScanJson was last written (UTC).</summary>
+    public DateTimeOffset? DiskUsageScanUtc { get; set; }
+    /// <summary>Latest <see cref="Heimdall.Shared.Contracts.DiskUsageScanProgressDto"/> JSON while a scan is in flight.</summary>
+    public string? DiskUsageScanProgressJson { get; set; }
+
     // --- Cost / hardware inventory (manual + optional agent enrich) ---
     public decimal? PurchaseCost { get; set; }
     /// <summary>ISO-ish currency code; default AUD when purchase cost is set.</summary>
     public string? PurchaseCurrency { get; set; }
+    /// <summary>When the hardware was purchased (manual Finance / Cost entry).</summary>
+    public DateOnly? PurchaseDate { get; set; }
     public DateOnly? WarrantyStartDate { get; set; }
     public DateOnly? WarrantyEndDate { get; set; }
     public string? HardwareGpu { get; set; }
@@ -101,9 +112,27 @@ public class Machine
     public string? PendingTuflowStartJson { get; set; }
     /// <summary>Latest JSON TuflowRunStatusDto reported by the agent for the run it is tracking, if any.</summary>
     public string? TuflowRunStatusJson { get; set; }
+    /// <summary>JSON string array of RunIds to graceful-stop (multi-run queue). Empty/null = stop the tracked run (legacy).</summary>
+    public string? PendingTuflowStopRunIdsJson { get; set; }
+    /// <summary>Max concurrent Heimdall-launched TUFLOW processes on this host. Default 1 until licence model is validated.</summary>
+    public int TuflowMaxConcurrentRuns { get; set; } = 1;
+    /// <summary>Optional GPU card cap for queue dispatch (informational / future slot math). Null = unset.</summary>
+    public int? TuflowMaxGpuCards { get; set; }
+    /// <summary>Optional CPU thread cap for queue dispatch (informational). Null = unset.</summary>
+    public int? TuflowMaxCpuThreads { get; set; }
+    /// <summary>When true, queue items with UseLocalScratch pick a non-C local drive at launch.</summary>
+    public bool TuflowPreferLocalScratch { get; set; } = true;
+    /// <summary>Minimum free GB required on a volume before it can be used as TUFLOW scratch.</summary>
+    public double TuflowScratchMinFreeGb { get; set; } = 50;
+    /// <summary>Allow scratch on C: when no other fixed drive meets the free-space floor.</summary>
+    public bool TuflowAllowScratchOnC { get; set; }
 
     /// <summary>JSON ClientUpdateRequestDto queued for silent agent self-update.</summary>
     public string? PendingClientUpdateJson { get; set; }
+    /// <summary>JSON ClientDepositRequestDto queued for DepositClientPack (versioned Temp drop).</summary>
+    public string? PendingClientDepositJson { get; set; }
+    /// <summary>Queued ApiBaseUrl for SetApiBaseUrl (agent rewrites appsettings then restarts).</summary>
+    public string? PendingApiBaseUrl { get; set; }
     /// <summary>Client update workflow progress (phase, detail, timestamps).</summary>
     public string? ClientUpdateProgressJson { get; set; }
 
@@ -285,6 +314,8 @@ public class ProcessCatalogEntry
     /// <summary>Heuristic suggestion computed when first seen and not yet explicitly classified; see ProcessCatalogService.</summary>
     public AppGroup? SuggestedGroup { get; set; }
     public string? SuggestionReason { get; set; }
+    /// <summary>When true, this catalog app can appear on the public Remote Workstations pool (search and notes).</summary>
+    public bool AllowAdvertiseRdp { get; set; }
 }
 
 /// <summary>Performance metric threshold policy scoped to All / Region / Office / Group / Machine.</summary>
@@ -333,10 +364,43 @@ public class MachineBooking
     public int MachineId { get; set; }
     public Machine Machine { get; set; } = null!;
     public required string BookedByEmail { get; set; }
+    /// <summary>Optional display name (honor-system public bookings).</summary>
+    public string? BookedByName { get; set; }
     public DateTimeOffset StartUtc { get; set; }
     public DateTimeOffset EndUtc { get; set; }
     public DateTimeOffset CreatedUtc { get; set; }
     public string? Notes { get; set; }
+}
+
+public enum MachineSoftwareCapabilitySource
+{
+    Detected = 0,
+    Manual = 1
+}
+
+public enum MachineSoftwareCapabilityStatus
+{
+    Pending = 0,
+    Approved = 1,
+    Rejected = 2
+}
+
+/// <summary>
+/// Software / capability tag on a public-pool machine. Only Approved labels appear in the public filter.
+/// </summary>
+public class MachineSoftwareCapability
+{
+    public int Id { get; set; }
+    public int MachineId { get; set; }
+    public Machine Machine { get; set; } = null!;
+    /// <summary>Display label e.g. Revit, AutoCAD.</summary>
+    public required string Label { get; set; }
+    public MachineSoftwareCapabilitySource Source { get; set; }
+    public MachineSoftwareCapabilityStatus Status { get; set; }
+    public DateTimeOffset CreatedUtc { get; set; }
+    public DateTimeOffset? ReviewedUtc { get; set; }
+    public string? ProposedBy { get; set; }
+    public string? ReviewedBy { get; set; }
 }
 
 /// <summary>Maps a Windows username (and optional domain) to a team.</summary>
@@ -405,6 +469,44 @@ public class AppLicenseCost
     public double LicenseCostPerYear { get; set; }
 }
 
+/// <summary>Design vs simulation — drives Finance $/hour attribution rules.</summary>
+public static class LicenseWorkloadKinds
+{
+    public const string Design = "Design";
+    public const string Simulation = "Simulation";
+}
+
+/// <summary>Which compute axis to prefer for simulation util intensity / util÷cost.</summary>
+public static class LicenseComputeBiases
+{
+    public const string Cpu = "Cpu";
+    public const string Gpu = "Gpu";
+    public const string Either = "Either";
+}
+
+/// <summary>
+/// Yearly software license purchase (Finance). Latest year per process syncs into <see cref="AppLicenseCost"/> for Socratize.
+/// </summary>
+public class AppLicensePurchase
+{
+    public int Id { get; set; }
+    public string Vendor { get; set; } = "";
+    public required string SoftwareName { get; set; }
+    /// <summary>Normalized process name matched from Discovery catalog.</summary>
+    public required string ProcessName { get; set; }
+    public int? ProcessCatalogEntryId { get; set; }
+    public ProcessCatalogEntry? ProcessCatalogEntry { get; set; }
+    public double LicenseCost { get; set; }
+    public double MaintenanceCost { get; set; }
+    public int PurchaseYear { get; set; }
+    /// <summary><see cref="LicenseWorkloadKinds"/>.</summary>
+    public string WorkloadKind { get; set; } = LicenseWorkloadKinds.Design;
+    /// <summary><see cref="LicenseComputeBiases"/>.</summary>
+    public string ComputeBias { get; set; } = LicenseComputeBiases.Either;
+    public string? Notes { get; set; }
+    public DateTimeOffset CreatedUtc { get; set; } = DateTimeOffset.UtcNow;
+}
+
 /// <summary>
 /// Apply/ignore relationship between a team and an app list (many-to-many).
 /// Tracking visibility on Machines uses links with <see cref="IsExcluded"/> = false.
@@ -418,6 +520,57 @@ public class TeamAppListLink
     public AppList AppList { get; set; } = null!;
     /// <summary>When true, list is linked but ignored for this team (Do Not Track).</summary>
     public bool IsExcluded { get; set; }
+    /// <summary>
+    /// When true, Spec auto-add / Discovery Spec review targets this list for the team.
+    /// At most one non-excluded primary per team (enforced in SpecReviewService / Teams UI).
+    /// </summary>
+    public bool IsPrimary { get; set; }
+}
+
+/// <summary>
+/// Pending / decided Specialization review for a catalog path+exe on a team.
+/// Sampling still uses process name on the team's primary AppList; path is discovery identity only.
+/// </summary>
+public class SpecReviewItem
+{
+    public int Id { get; set; }
+    public int? CatalogEntryId { get; set; }
+    public required string ProcessName { get; set; }
+    public string ExecutablePath { get; set; } = "";
+    public string? DisplayName { get; set; }
+    public int TeamId { get; set; }
+    public Team Team { get; set; } = null!;
+    /// <summary>Pending | Continued | Ignored | Archived</summary>
+    public string Status { get; set; } = SpecReviewStatuses.Pending;
+    public DateTimeOffset CreatedUtc { get; set; }
+    public DateTimeOffset? DecidedUtc { get; set; }
+    public bool AutoAddedToPrimaryList { get; set; }
+}
+
+public static class SpecReviewStatuses
+{
+    public const string Pending = "Pending";
+    public const string Continued = "Continued";
+    public const string Ignored = "Ignored";
+    public const string Archived = "Archived";
+}
+
+/// <summary>
+/// Network-path Spec apps unseen for 12+ months — admin should confirm keep sticky or remove.
+/// </summary>
+public class SpecStaleAlert
+{
+    public int Id { get; set; }
+    public int? CatalogEntryId { get; set; }
+    public required string ProcessName { get; set; }
+    public string ExecutablePath { get; set; } = "";
+    public string? DisplayName { get; set; }
+    public DateTimeOffset FirstFlaggedUtc { get; set; }
+    public DateTimeOffset LastSeenUtc { get; set; }
+    /// <summary>When set, alert is resolved (kept sticky or removed).</summary>
+    public DateTimeOffset? ResolvedUtc { get; set; }
+    /// <summary>null = unresolved; true = keep sticky; false = removed/archived.</summary>
+    public bool? KeepSticky { get; set; }
 }
 
 /// <summary>Named schema / app list of process names, optionally with a primary team for metadata.</summary>
@@ -608,6 +761,15 @@ public class FleetMetricSnapshot
     /// <summary>True when TuflowRunning and any active threshold is met (stored at ingest for stable history).</summary>
     public bool IsActive { get; set; }
 
+    /// <summary>Local TUFLOW process count from agent (null = older agent).</summary>
+    public int? TuflowInstanceCount { get; set; }
+    /// <summary>Agent-estimated HPC seats from -nt/GPU/cmdline (null = older agent).</summary>
+    public int? ClaimedHpcSeats { get; set; }
+    /// <summary>Agent-estimated Classic seats (null = older agent).</summary>
+    public int? ClaimedClassicSeats { get; set; }
+    /// <summary>Short claim evidence for tooltips.</summary>
+    public string? TuflowClaimDetail { get; set; }
+
     /// <summary>JSON array of TopProcessSampleDto — top CPU contributors at this sample.</summary>
     public string TopCpuProcessesJson { get; set; } = "[]";
     /// <summary>JSON array of TopProcessSampleDto — top GPU contributors at this sample.</summary>
@@ -632,7 +794,10 @@ public class TuflowRunRecord
     public required string RunName { get; set; }
     public int MachineId { get; set; }
     public Machine Machine { get; set; } = null!;
+    /// <summary>Primary .tcf when known; for Cmd launches may stay empty until the launcher inspects the script.</summary>
     public required string TcfPath { get; set; }
+    /// <summary>Ready-made .cmd/.bat path when LaunchMode is Cmd; null for classic exe+.tcf starts.</summary>
+    public string? CmdPath { get; set; }
     public DateTimeOffset RequestedUtc { get; set; }
     public string? RequestedBy { get; set; }
     public DateTimeOffset? StartedUtc { get; set; }
@@ -651,6 +816,86 @@ public class TuflowRunRecord
     public string? ErrorSummary { get; set; }
     public string? LastCheckpointFile { get; set; }
     public DateTimeOffset UpdatedUtc { get; set; }
+
+    /// <summary>Local scratch drive letter, e.g. D:.</summary>
+    public string? ScratchDrive { get; set; }
+    public string? LocalResultsPath { get; set; }
+    public string? ArchivePath { get; set; }
+    /// <summary>One of TuflowTransferStates.*</summary>
+    public string? TransferState { get; set; }
+    public string? TransferDetail { get; set; }
+}
+
+/// <summary>
+/// CPU/GPU-threshold-detected TUFLOW behaviour run (manual or Heimdall-launched). Independent of
+/// <see cref="TuflowRunRecord"/> which tracks launcher-managed starts. One open row per machine
+/// while Watching/Active; closed when stop is confirmed.
+/// </summary>
+public class TuflowBehaviourRun
+{
+    public long Id { get; set; }
+    public required string RunId { get; set; }
+    public int MachineId { get; set; }
+    public Machine Machine { get; set; } = null!;
+    public string? Username { get; set; }
+    /// <summary>Copied from Machine inventory at open for hardware-vs-behaviour analysis.</summary>
+    public string? HardwareCpu { get; set; }
+    public string? HardwareGpu { get; set; }
+    public double? HardwareRamGb { get; set; }
+    /// <summary>One of TuflowBehaviourStates.*</summary>
+    public required string State { get; set; }
+    /// <summary>When tuflow.exe was first observed for this watch window.</summary>
+    public DateTimeOffset ProcessFirstSeenUtc { get; set; }
+    /// <summary>First of the confirming elevated pair (CPU or GPU above threshold for N intervals).</summary>
+    public DateTimeOffset? DetectedStartUtc { get; set; }
+    /// <summary>First of the confirming low/gone pair.</summary>
+    public DateTimeOffset? DetectedEndUtc { get; set; }
+    /// <summary>When process left after DetectedEndUtc (idle tail end); null if gone at stop confirm.</summary>
+    public DateTimeOffset? ProcessGoneUtc { get; set; }
+    /// <summary>Seconds from ProcessFirstSeenUtc to DetectedStartUtc.</summary>
+    public double? RampUpSeconds { get; set; }
+    /// <summary>Seconds from DetectedEndUtc to ProcessGoneUtc (process still open after speed drop).</summary>
+    public double? RampDownSeconds { get; set; }
+    public int ElevatedStreak { get; set; }
+    public int LowStreak { get; set; }
+    public int AbsentStreak { get; set; }
+    public DateTimeOffset? CandidateStartUtc { get; set; }
+    public DateTimeOffset? CandidateEndUtc { get; set; }
+    public double? PeakCpuPercent { get; set; }
+    public double? PeakGpuPercent { get; set; }
+    public double? SumCpuPercent { get; set; }
+    public double? SumGpuPercent { get; set; }
+    public int SampleCount { get; set; }
+    /// <summary>JSON object: bucket label → seconds spent (GPU% histogram).</summary>
+    public string GpuPercentHistogramJson { get; set; } = "{}";
+    /// <summary>JSON array of distinct GPU engine labels observed.</summary>
+    public string GpuEnginesObservedJson { get; set; } = "[]";
+    /// <summary>Optional link to Heimdall launcher RunId when one is active on the machine.</summary>
+    public string? LinkedTuflowRunId { get; set; }
+    public DateTimeOffset UpdatedUtc { get; set; }
+
+    public List<TuflowBehaviourSample> Samples { get; set; } = [];
+}
+
+/// <summary>Per-interval sample while a <see cref="TuflowBehaviourRun"/> is open (watching/active/idle tail).</summary>
+public class TuflowBehaviourSample
+{
+    public long Id { get; set; }
+    public long BehaviourRunId { get; set; }
+    public TuflowBehaviourRun BehaviourRun { get; set; } = null!;
+    public DateTimeOffset SampledAtUtc { get; set; }
+    public int IntervalSeconds { get; set; } = 30;
+    public bool TuflowRunning { get; set; }
+    public double? ProcessCpuPercent { get; set; }
+    public double? ProcessGpuPercent { get; set; }
+    public double? MachineCpuPercent { get; set; }
+    public double? MachineGpuPercent { get; set; }
+    public double? MachineRamUsedMb { get; set; }
+    public double? ProcessDiskWriteMBps { get; set; }
+    public double? MachineDiskWriteMBps { get; set; }
+    public double? NetworkOutMBps { get; set; }
+    /// <summary>JSON array of GpuEngineSightingDto.</summary>
+    public string GpuEnginesJson { get; set; } = "[]";
 }
 
 /// <summary>Latest live resource-metrics snapshot reported by the agent for a machine (one row per machine, upserted).</summary>
@@ -739,4 +984,100 @@ public class CustomTheme
 
     public DateTime CreatedUtc { get; set; }
     public DateTime UpdatedUtc { get; set; }
+}
+
+/// <summary>
+/// First-party site usage event (page view, dwell duration, or link click) for the Admin Usage report.
+/// </summary>
+public class SiteUsageEvent
+{
+    public long Id { get; set; }
+    public DateTimeOffset OccurredUtc { get; set; }
+    /// <summary>pageview | duration | click</summary>
+    public required string EventType { get; set; }
+    public required string Path { get; set; }
+    /// <summary>Sanitized query string (secret keys stripped).</summary>
+    public string? Query { get; set; }
+    /// <summary>Windows identity, staff email, or anonymous:{sessionShort}.</summary>
+    public string? UserName { get; set; }
+    public string? SessionId { get; set; }
+    /// <summary>Correlates duration/click rows with the originating pageview.</summary>
+    public string? PageViewId { get; set; }
+    public int? DurationSeconds { get; set; }
+    public string? LinkHref { get; set; }
+    public string? LinkText { get; set; }
+    public string? IpAddress { get; set; }
+    public string? UserAgent { get; set; }
+    public string? Referrer { get; set; }
+}
+
+/// <summary>Periodic in-process API health probe (DB latency + ok flag) for uptime dashboard.</summary>
+public class ApiHealthSample
+{
+    public long Id { get; set; }
+    public DateTimeOffset SampledAtUtc { get; set; }
+    public bool Ok { get; set; }
+    public int? DbLatencyMs { get; set; }
+    public string? Detail { get; set; }
+}
+
+/// <summary>Detected API outage or heal restart window.</summary>
+public class ApiHealthIncident
+{
+    public long Id { get; set; }
+    public DateTimeOffset StartedUtc { get; set; }
+    public DateTimeOffset? EndedUtc { get; set; }
+    /// <summary>probe | api-heal | startup</summary>
+    public required string Source { get; set; }
+    public string? Detail { get; set; }
+}
+
+/// <summary>Named TUFLOW run queue (per machine, fleet/unassigned, or saved template).</summary>
+public class TuflowQueue
+{
+    public int Id { get; set; }
+    /// <summary>Null = fleet/unassigned or template (see IsTemplate).</summary>
+    public int? MachineId { get; set; }
+    public Machine? Machine { get; set; }
+    public required string Name { get; set; }
+    public bool IsTemplate { get; set; }
+    public DateTimeOffset SavedUtc { get; set; }
+    public DateTimeOffset UpdatedUtc { get; set; }
+    public List<TuflowQueueItem> Items { get; set; } = [];
+}
+
+/// <summary>One simulation in a TUFLOW queue (scenario/event combo or one-off start).</summary>
+public class TuflowQueueItem
+{
+    public int Id { get; set; }
+    public int QueueId { get; set; }
+    public TuflowQueue Queue { get; set; } = null!;
+    /// <summary>Lower runs first. Ties broken by Id.</summary>
+    public int Priority { get; set; }
+    /// <summary>One of TuflowQueueItemStates.*</summary>
+    public required string State { get; set; }
+    /// <summary>Pinned host; null = next free Flood machine on dispatch.</summary>
+    public int? AssignedMachineId { get; set; }
+    public Machine? AssignedMachine { get; set; }
+    public string LaunchMode { get; set; } = "ExeTcf";
+    public string ExePath { get; set; } = "";
+    public string TcfPath { get; set; } = "";
+    public string? CmdPath { get; set; }
+    public string? WorkingDirectory { get; set; }
+    public string ScenariosJson { get; set; } = "[]";
+    public string EventsJson { get; set; } = "[]";
+    public string? ResultsFolder { get; set; }
+    public string? RunName { get; set; }
+    public string? RequestedBy { get; set; }
+    public string? RunId { get; set; }
+    /// <summary>When true and WorkingDirectory empty, agent picks local non-C scratch.</summary>
+    public bool UseLocalScratch { get; set; }
+    /// <summary>Archive UNC template/root; may include {hostname}. Empty = org default.</summary>
+    public string? ArchiveShare { get; set; }
+    /// <summary>Delete local scratch after verified robocopy. Default false.</summary>
+    public bool AutoCleanAfterVerify { get; set; }
+    public DateTimeOffset CreatedUtc { get; set; }
+    public DateTimeOffset? StartedUtc { get; set; }
+    public DateTimeOffset? EndedUtc { get; set; }
+    public string? ErrorSummary { get; set; }
 }

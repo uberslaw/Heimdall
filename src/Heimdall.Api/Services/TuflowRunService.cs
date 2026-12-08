@@ -18,13 +18,20 @@
 
 using System.Text.Json;
 using Heimdall.Api.Data;
+using Heimdall.Shared;
 using Heimdall.Shared.Contracts;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace Heimdall.Api.Services;
 
-public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetDashboard, ILogger<TuflowRunService> logger)
+public class TuflowRunService(
+    HeimdallDbContext db,
+    FleetDashboardService fleetDashboard,
+    TuflowQueueService queues,
+    TuflowScratchSettingsService scratchSettings,
+    CodeMeterLicenseHub codeMeterHub,
+    ILogger<TuflowRunService> logger)
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
 
@@ -53,13 +60,15 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
     public async Task<(bool Ok, string? Error, string? RunId)> QueueStartAsync(
         string hostname,
         string? runName,
-        string exePath,
-        string tcfPath,
+        string? exePath,
+        string? tcfPath,
         string? workingDirectory,
         List<string> scenarios,
         List<string> events,
         string? resultsFolder,
         string? requestedBy,
+        string? launchMode,
+        string? cmdPath,
         CancellationToken ct)
     {
         var machine = await db.Machines.FirstOrDefaultAsync(m => m.Hostname == hostname, ct);
@@ -69,31 +78,83 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
         if (!await IsFloodEnrolledAsync(machine.Id, ct))
             return (false, $"{hostname} is not enrolled as a Flood machine (Flood → Enrollment). Enroll it there first.", null);
 
-        var currentStatus = DeserializeStatus(machine.TuflowRunStatusJson);
-        if (IsActiveRunState(currentStatus?.State))
-            return (false, $"A run ({currentStatus!.RunId}, state {currentStatus.State}) is already tracked on {hostname}. Stop it first.", null);
+        var mode = string.Equals(launchMode, TuflowLaunchModes.Cmd, StringComparison.OrdinalIgnoreCase)
+            ? TuflowLaunchModes.Cmd
+            : TuflowLaunchModes.ExeTcf;
 
-        if (!string.IsNullOrWhiteSpace(machine.PendingTuflowStartJson))
-            return (false, $"A start request is already queued on {hostname}, waiting for agent pickup.", null);
+        string trimmedExe = "";
+        string trimmedTcf = "";
+        string? trimmedCmd = null;
 
-        // Defence in depth against double-booking a licence: the fleet sampler detects TUFLOW by process
-        // name regardless of who/what started it, so this also catches someone having started a run by
-        // hand on this machine outside Heimdall.
-        var liveRow = (await fleetDashboard.GetLiveFleetAsync(ct)).FirstOrDefault(l => l.MachineId == machine.Id);
-        if (liveRow?.TuflowRunning == true)
-            return (false, $"TUFLOW is already running on {hostname} (detected by fleet sampling, not queued via Heimdall). Confirm it's finished before starting a new run.", null);
+        if (mode == TuflowLaunchModes.Cmd)
+        {
+            var cmdCheck = ValidateCmdPath(cmdPath);
+            if (cmdCheck.Error is not null)
+                return (false, cmdCheck.Error, null);
+            trimmedCmd = cmdCheck.Path;
+            // Keep TcfPath populated with the script path so older UI that only shows TcfPath still
+            // displays a sensible filename (.cmd/.bat) before the launcher reports an inspected .tcf.
+            trimmedTcf = trimmedCmd!;
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(exePath))
+                return (false, "TUFLOW .exe path is required for exe+.tcf launches.", null);
+            if (string.IsNullOrWhiteSpace(tcfPath))
+                return (false, "Tcf path is required for exe+.tcf launches.", null);
+
+            trimmedExe = exePath.Trim();
+            trimmedTcf = tcfPath.Trim();
+            // Soft guard: UI "Recent runs" .tcf column shows Path.GetFileName — a folder like "...\runs"
+            // looks like a valid short name and CreateProcess/TUFLOW then fail opaquely on the agent.
+            if (!trimmedTcf.EndsWith(".tcf", StringComparison.OrdinalIgnoreCase))
+                return (false, $"Tcf path must be a .tcf file (got '{trimmedTcf}').", null);
+        }
+
+        if (TuflowLaunchPath.ValidateLaunch(
+                mode, trimmedExe, trimmedTcf, trimmedCmd, workingDirectory, resultsFolder) is { } pathErr)
+            return (false, pathErr, null);
+
+        if (!await HasLaunchSlotAsync(machine, ct))
+        {
+            var waitName = await ResolveRunNameAsync(machine.Id, runName, mode == TuflowLaunchModes.Cmd ? trimmedCmd! : trimmedTcf, ct);
+            await queues.AddOneOffMirrorAsync(
+                machine.Id,
+                runId: "",
+                waitName,
+                mode,
+                trimmedExe,
+                mode == TuflowLaunchModes.Cmd ? "" : trimmedTcf,
+                trimmedCmd,
+                string.IsNullOrWhiteSpace(workingDirectory) ? null : workingDirectory.Trim(),
+                mode == TuflowLaunchModes.Cmd ? [] : scenarios.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).ToList(),
+                mode == TuflowLaunchModes.Cmd ? [] : events.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).ToList(),
+                string.IsNullOrWhiteSpace(resultsFolder) ? null : resultsFolder.Trim(),
+                requestedBy,
+                TuflowQueueItemStates.Queued,
+                ct);
+            logger.LogWarning("TUFLOW start for {Host} added to wait queue (host busy)", hostname);
+            return (true, "queued-wait", null);
+        }
 
         var runId = Guid.NewGuid().ToString("n");
-        var resolvedRunName = await ResolveRunNameAsync(machine.Id, runName, tcfPath, ct);
+        var nameHint = mode == TuflowLaunchModes.Cmd ? trimmedCmd! : trimmedTcf;
+        var resolvedRunName = await ResolveRunNameAsync(machine.Id, runName, nameHint, ct);
         var request = new TuflowStartRequestDto
         {
             RunId = runId,
             RunName = resolvedRunName,
-            ExePath = exePath.Trim(),
-            TcfPath = tcfPath.Trim(),
+            LaunchMode = mode,
+            ExePath = trimmedExe,
+            TcfPath = mode == TuflowLaunchModes.Cmd ? "" : trimmedTcf,
+            CmdPath = trimmedCmd,
             WorkingDirectory = string.IsNullOrWhiteSpace(workingDirectory) ? null : workingDirectory.Trim(),
-            Scenarios = scenarios.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).ToList(),
-            Events = events.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).ToList(),
+            Scenarios = mode == TuflowLaunchModes.Cmd
+                ? []
+                : scenarios.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).ToList(),
+            Events = mode == TuflowLaunchModes.Cmd
+                ? []
+                : events.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).ToList(),
             ResultsFolder = string.IsNullOrWhiteSpace(resultsFolder) ? null : resultsFolder.Trim(),
             RequestedUtc = DateTimeOffset.UtcNow,
             RequestedBy = requestedBy
@@ -107,7 +168,8 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
             RunId = runId,
             RunName = resolvedRunName,
             State = TuflowRunStates.Starting,
-            TcfPath = request.TcfPath,
+            TcfPath = mode == TuflowLaunchModes.Cmd ? null : request.TcfPath,
+            CmdPath = request.CmdPath,
             UpdatedUtc = request.RequestedUtc
         }, JsonOptions);
 
@@ -118,7 +180,8 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
             RunId = runId,
             RunName = resolvedRunName,
             MachineId = machine.Id,
-            TcfPath = request.TcfPath,
+            TcfPath = mode == TuflowLaunchModes.Cmd ? (request.CmdPath ?? trimmedTcf) : request.TcfPath,
+            CmdPath = request.CmdPath,
             RequestedUtc = request.RequestedUtc,
             RequestedBy = requestedBy,
             State = TuflowRunStates.Starting,
@@ -126,15 +189,42 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
         });
 
         await db.SaveChangesAsync(ct);
-        logger.LogWarning("Queued TUFLOW start ({RunId}, \"{RunName}\") for {Host}: {Tcf}", runId, resolvedRunName, hostname, request.TcfPath);
+        logger.LogWarning(
+            "Queued TUFLOW start ({RunId}, \"{RunName}\", {Mode}) for {Host}: {Target}",
+            runId, resolvedRunName, mode, hostname,
+            mode == TuflowLaunchModes.Cmd ? request.CmdPath : request.TcfPath);
+        codeMeterHub.RequestPollSoon($"tuflow-start:{hostname}");
         return (true, null, runId);
+    }
+
+    /// <summary>
+    /// Server-side path shape checks for Cmd mode. Existence/content inspection runs on the agent
+    /// (TuflowLauncher) because the API host usually cannot see modelling UNC shares.
+    /// </summary>
+    private static (string? Path, string? Error) ValidateCmdPath(string? cmdPath)
+    {
+        if (string.IsNullOrWhiteSpace(cmdPath))
+            return (null, "CMD/BAT path is required for \"Use existing CMD\" launches.");
+
+        var trimmed = cmdPath.Trim();
+        var ext = Path.GetExtension(trimmed);
+        if (!ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase)
+            && !ext.Equals(".bat", StringComparison.OrdinalIgnoreCase))
+        {
+            return (null, $"CMD/BAT path must end with .cmd or .bat (got '{trimmed}').");
+        }
+
+        if (TuflowLaunchPath.ValidateRequired(trimmed, "CMD/BAT path") is { } pathErr)
+            return (null, pathErr);
+
+        return (trimmed, null);
     }
 
     /// <summary>
     /// Resolution order per Chris's request ("...ask them to enter a name for the run on launch..."):
     /// 1. Whatever the user typed on the start form (trimmed, if non-blank).
-    /// 2. The .tcf filename without extension (e.g. "M04_5m_001.tcf" -&gt; "M04_5m_001") — usually far more
-    ///    useful than a generic label, since Chris's team already names their .tcf files meaningfully.
+    /// 2. The .tcf / .cmd / .bat filename without extension (e.g. "M04_5m_001.tcf" -&gt; "M04_5m_001") —
+    ///    usually far more useful than a generic label, since Chris's team already names their files meaningfully.
     /// 3. "Sim {N}" where N is a 1-based count of runs already queued on this machine (including this one),
     ///    only reached if both of the above are somehow unavailable.
     /// </summary>
@@ -178,6 +268,7 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
             State = TuflowRunStates.StopRequested,
             ProcessId = status.ProcessId,
             TcfPath = status.TcfPath,
+            CmdPath = status.CmdPath,
             StartedUtc = status.StartedUtc,
             StopRequestedUtc = now,
             LastCheckpointUtc = status.LastCheckpointUtc,
@@ -194,9 +285,76 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
             ErrorSummary = status.ErrorSummary
         };
         machine.TuflowRunStatusJson = JsonSerializer.Serialize(updated, JsonOptions);
+        await UpsertHistoryAsync(machine.Id, updated, ct);
+        await queues.SyncItemFromRunAsync(status.RunId, TuflowRunStates.StopRequested, null, ct);
 
         await db.SaveChangesAsync(ct);
         logger.LogWarning("Queued TuflowStopGraceful for {Host} (run {RunId})", hostname, status.RunId);
+        codeMeterHub.RequestPollSoon($"tuflow-stop:{hostname}");
+        return (true, null);
+    }
+
+    /// <summary>
+    /// Clears a stuck Starting/Running/StopRequested slot without waiting on the agent (e.g. launch never
+    /// produced a process). Prefer <see cref="QueueStopGracefulAsync"/> when TUFLOW is actually running.
+    /// </summary>
+    public async Task<(bool Ok, string? Error)> AbandonActiveRunAsync(string hostname, CancellationToken ct)
+    {
+        var machine = await db.Machines.FirstOrDefaultAsync(m => m.Hostname == hostname, ct);
+        if (machine is null)
+            return (false, $"Machine '{hostname}' not found.");
+
+        if (!await IsFloodEnrolledAsync(machine.Id, ct))
+            return (false, $"{hostname} is not enrolled as a Flood machine.");
+
+        var status = DeserializeStatus(machine.TuflowRunStatusJson);
+        if (status is null || !IsActiveRunState(status.State))
+            return (false, $"No active TUFLOW run tracked on {hostname}.");
+
+        machine.PendingTuflowStartJson = null;
+        var pending = RemoteMachineService.DeserializeCommands(machine.PendingCommandsJson);
+        pending.RemoveAll(c =>
+            string.Equals(c, RemoteMachineCommands.TuflowStopGraceful, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(c, RemoteMachineCommands.TuflowClearRun, StringComparison.OrdinalIgnoreCase));
+        // Ask the agent to drop current-run.json so the next heartbeat cannot resurrect Starting.
+        pending.Add(RemoteMachineCommands.TuflowClearRun);
+        machine.PendingCommandsJson = JsonSerializer.Serialize(pending.Distinct(StringComparer.OrdinalIgnoreCase), JsonOptions);
+
+        var now = DateTimeOffset.UtcNow;
+        var failed = new TuflowRunStatusDto
+        {
+            RunId = status.RunId,
+            RunName = status.RunName,
+            State = TuflowRunStates.Failed,
+            ProcessId = status.ProcessId,
+            TcfPath = status.TcfPath,
+            CmdPath = status.CmdPath,
+            StartedUtc = status.StartedUtc,
+            StopRequestedUtc = status.StopRequestedUtc,
+            LastCheckpointUtc = status.LastCheckpointUtc,
+            LastCheckpointFile = status.LastCheckpointFile,
+            ExitCode = status.ExitCode,
+            Message = "Abandoned from dashboard (cleared stuck run).",
+            UpdatedUtc = now,
+            PercentComplete = status.PercentComplete,
+            SimulationTimeHours = status.SimulationTimeHours,
+            SimulationEndTimeHours = status.SimulationEndTimeHours,
+            ClockTimeRemainingHours = status.ClockTimeRemainingHours,
+            WarningCount = status.WarningCount,
+            MassErrorPercent = status.MassErrorPercent,
+            ErrorSummary = "Abandoned from dashboard (cleared stuck run).",
+            ScratchDrive = status.ScratchDrive,
+            LocalResultsPath = status.LocalResultsPath,
+            ArchivePath = status.ArchivePath,
+            TransferState = status.TransferState,
+            TransferDetail = status.TransferDetail
+        };
+        machine.TuflowRunStatusJson = JsonSerializer.Serialize(failed, JsonOptions);
+        await UpsertHistoryAsync(machine.Id, failed, ct);
+        await queues.SyncItemFromRunAsync(status.RunId, TuflowRunStates.Failed, failed.ErrorSummary, ct);
+        await db.SaveChangesAsync(ct);
+        logger.LogWarning("Abandoned stuck TUFLOW run {RunId} on {Host} (queued TuflowClearRun)", status.RunId, hostname);
+        codeMeterHub.RequestPollSoon($"tuflow-abandon:{hostname}");
         return (true, null);
     }
 
@@ -212,28 +370,98 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
     {
         if (heartbeat.TuflowRunStatus is { } reported)
         {
-            machine.TuflowRunStatusJson = JsonSerializer.Serialize(reported, JsonOptions);
+            // Force clear / terminal history must stick: agents that still hold current-run.json keep
+            // emitting Starting and used to overwrite Failed + resurrect Fleet Sims / queue slots.
+            if (await IsTerminalRunRevivalAsync(reported, ct))
+            {
+                logger.LogWarning(
+                    "Ignoring TUFLOW heartbeat revive for ended run {RunId} on machine {MachineId} (reported {State})",
+                    reported.RunId, machine.Id, reported.State);
+                EnsurePendingClearRun(machine);
+                // Keep machine live status terminal if a prior revive already overwrote it.
+                var live = DeserializeStatus(machine.TuflowRunStatusJson);
+                if (live is not null
+                    && string.Equals(live.RunId, reported.RunId, StringComparison.OrdinalIgnoreCase)
+                    && IsActiveRunState(live.State))
+                {
+                    var failed = new TuflowRunStatusDto
+                    {
+                        RunId = live.RunId,
+                        RunName = live.RunName,
+                        State = TuflowRunStates.Failed,
+                        ProcessId = live.ProcessId,
+                        TcfPath = live.TcfPath,
+                        CmdPath = live.CmdPath,
+                        StartedUtc = live.StartedUtc,
+                        StopRequestedUtc = live.StopRequestedUtc,
+                        LastCheckpointUtc = live.LastCheckpointUtc,
+                        LastCheckpointFile = live.LastCheckpointFile,
+                        ExitCode = live.ExitCode,
+                        Message = "Abandoned from dashboard (cleared stuck run).",
+                        UpdatedUtc = DateTimeOffset.UtcNow,
+                        PercentComplete = live.PercentComplete,
+                        SimulationTimeHours = live.SimulationTimeHours,
+                        SimulationEndTimeHours = live.SimulationEndTimeHours,
+                        ClockTimeRemainingHours = live.ClockTimeRemainingHours,
+                        WarningCount = live.WarningCount,
+                        MassErrorPercent = live.MassErrorPercent,
+                        ErrorSummary = "Abandoned from dashboard (cleared stuck run).",
+                        ScratchDrive = live.ScratchDrive,
+                        LocalResultsPath = live.LocalResultsPath,
+                        ArchivePath = live.ArchivePath,
+                        TransferState = live.TransferState,
+                        TransferDetail = live.TransferDetail
+                    };
+                    machine.TuflowRunStatusJson = JsonSerializer.Serialize(failed, JsonOptions);
+                    await UpsertHistoryAsync(machine.Id, failed, ct);
+                }
+            }
+            else
+            {
+                machine.TuflowRunStatusJson = JsonSerializer.Serialize(reported, JsonOptions);
 
-            // Once the agent confirms it picked up the start request for this RunId, clear the pending
-            // copy so a stale request is never re-sent on a later config refresh.
-            var pendingStart = DeserializeStartRequest(machine.PendingTuflowStartJson);
-            if (pendingStart is not null && string.Equals(pendingStart.RunId, reported.RunId, StringComparison.OrdinalIgnoreCase))
-                machine.PendingTuflowStartJson = null;
+                // Once the agent confirms it picked up the start request for this RunId, clear the pending
+                // copy so a stale request is never re-sent on a later config refresh.
+                var pendingStart = DeserializeStartRequest(machine.PendingTuflowStartJson);
+                if (pendingStart is not null && string.Equals(pendingStart.RunId, reported.RunId, StringComparison.OrdinalIgnoreCase))
+                    machine.PendingTuflowStartJson = null;
 
-            await UpsertHistoryAsync(machine.Id, reported, ct);
+                await UpsertHistoryAsync(machine.Id, reported, ct);
+                await queues.SyncItemFromRunAsync(reported.RunId, reported.State, reported.ErrorSummary ?? reported.Message, ct);
+            }
         }
 
         if (heartbeat.AcknowledgedCommands.Count == 0)
             return;
 
-        var ackedStop = heartbeat.AcknowledgedCommands.Any(c =>
-            string.Equals(c, RemoteMachineCommands.TuflowStopGraceful, StringComparison.OrdinalIgnoreCase));
-        if (!ackedStop)
-            return;
-
         var pending = RemoteMachineService.DeserializeCommands(machine.PendingCommandsJson);
-        pending.RemoveAll(c => string.Equals(c, RemoteMachineCommands.TuflowStopGraceful, StringComparison.OrdinalIgnoreCase));
-        machine.PendingCommandsJson = pending.Count == 0 ? null : JsonSerializer.Serialize(pending, JsonOptions);
+        var removed = pending.RemoveAll(c =>
+            heartbeat.AcknowledgedCommands.Any(a => string.Equals(a, c, StringComparison.OrdinalIgnoreCase)
+                && (string.Equals(c, RemoteMachineCommands.TuflowStopGraceful, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(c, RemoteMachineCommands.TuflowClearRun, StringComparison.OrdinalIgnoreCase))));
+        if (removed > 0)
+            machine.PendingCommandsJson = pending.Count == 0 ? null : JsonSerializer.Serialize(pending, JsonOptions);
+    }
+
+    private async Task<bool> IsTerminalRunRevivalAsync(TuflowRunStatusDto reported, CancellationToken ct)
+    {
+        if (!IsActiveRunState(reported.State) || string.IsNullOrWhiteSpace(reported.RunId))
+            return false;
+
+        // EndedUtc is the durable "this run is finished" marker — State alone can be corrupted to
+        // Starting by an older heartbeat that already revived the row before this guard existed.
+        var record = await db.TuflowRunRecords.AsNoTracking()
+            .FirstOrDefaultAsync(r => r.RunId == reported.RunId, ct);
+        return record?.EndedUtc is not null;
+    }
+
+    private static void EnsurePendingClearRun(Machine machine)
+    {
+        var pending = RemoteMachineService.DeserializeCommands(machine.PendingCommandsJson);
+        if (pending.Contains(RemoteMachineCommands.TuflowClearRun, StringComparer.OrdinalIgnoreCase))
+            return;
+        pending.Add(RemoteMachineCommands.TuflowClearRun);
+        machine.PendingCommandsJson = JsonSerializer.Serialize(pending, JsonOptions);
     }
 
     /// <summary>
@@ -254,7 +482,10 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
                 // only fires for pre-existing runs from before RunName existed, or a manual DB edit.
                 RunName = status.RunName ?? status.RunId,
                 MachineId = machineId,
-                TcfPath = status.TcfPath ?? "(unknown)",
+                TcfPath = !string.IsNullOrWhiteSpace(status.TcfPath)
+                    ? status.TcfPath!
+                    : (status.CmdPath ?? "(unknown)"),
+                CmdPath = status.CmdPath,
                 RequestedUtc = status.StartedUtc ?? status.UpdatedUtc,
                 State = status.State,
                 UpdatedUtc = status.UpdatedUtc
@@ -263,8 +494,22 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
         }
 
         record.RunName = status.RunName ?? record.RunName;
-        record.State = status.State;
+        // Never reopen a run that already ended (Force clear / Completed / Failed).
+        if (record.EndedUtc is null || !IsActiveRunState(status.State))
+            record.State = status.State;
         record.StartedUtc ??= status.StartedUtc;
+        if (!string.IsNullOrWhiteSpace(status.CmdPath))
+            record.CmdPath = status.CmdPath;
+        // Prefer a real .tcf discovered by the launcher over a placeholder that was the .cmd path.
+        if (!string.IsNullOrWhiteSpace(status.TcfPath)
+            && status.TcfPath.EndsWith(".tcf", StringComparison.OrdinalIgnoreCase))
+        {
+            record.TcfPath = status.TcfPath;
+        }
+        else if (string.IsNullOrWhiteSpace(record.TcfPath) && !string.IsNullOrWhiteSpace(status.CmdPath))
+        {
+            record.TcfPath = status.CmdPath!;
+        }
         record.PercentComplete = status.PercentComplete ?? record.PercentComplete;
         record.SimulationTimeHours = status.SimulationTimeHours ?? record.SimulationTimeHours;
         record.SimulationEndTimeHours = status.SimulationEndTimeHours ?? record.SimulationEndTimeHours;
@@ -281,8 +526,23 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
             // clobber a later run's fields (RunId is unique per run, but defensive either way).
             record.EndedUtc = status.UpdatedUtc;
             record.ExitCode = status.ExitCode;
-            record.ErrorSummary = status.ErrorSummary;
+            // Early launch failures (CreateProcess, missing .tcf, etc.) put the reason in Message and
+            // leave ErrorSummary null — persist Message so Machine "Recent runs" Detail is not blank.
+            record.ErrorSummary = !string.IsNullOrWhiteSpace(status.ErrorSummary)
+                ? status.ErrorSummary
+                : status.Message;
         }
+
+        if (!string.IsNullOrWhiteSpace(status.ScratchDrive))
+            record.ScratchDrive = status.ScratchDrive;
+        if (!string.IsNullOrWhiteSpace(status.LocalResultsPath))
+            record.LocalResultsPath = status.LocalResultsPath;
+        if (!string.IsNullOrWhiteSpace(status.ArchivePath))
+            record.ArchivePath = status.ArchivePath;
+        if (!string.IsNullOrWhiteSpace(status.TransferState))
+            record.TransferState = status.TransferState;
+        if (!string.IsNullOrWhiteSpace(status.TransferDetail))
+            record.TransferDetail = status.TransferDetail;
     }
 
     /// <summary>Recent run history for one machine (newest first), for the Machine page. See Machine.cshtml patch.</summary>
@@ -292,14 +552,16 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
         if (machine is null)
             return [];
 
-        var rows = await db.TuflowRunRecords.AsNoTracking()
-            .Where(r => r.MachineId == machine.Id)
+        // SQLite cannot ORDER BY DateTimeOffset — sort/take in memory.
+        var rows = (await db.TuflowRunRecords.AsNoTracking()
+                .Where(r => r.MachineId == machine.Id)
+                .ToListAsync(ct))
             .OrderByDescending(r => r.RequestedUtc)
             .Take(Math.Clamp(take, 1, 200))
-            .ToListAsync(ct);
+            .ToList();
 
         return rows.Select(r => new TuflowRunHistoryEntry(
-            r.RunId, r.RunName, r.TcfPath, r.RequestedUtc, r.RequestedBy, r.StartedUtc, r.EndedUtc, r.State,
+            r.RunId, r.RunName, r.TcfPath, r.CmdPath, r.RequestedUtc, r.RequestedBy, r.StartedUtc, r.EndedUtc, r.State,
             r.PercentComplete, r.SimulationTimeHours, r.SimulationEndTimeHours, r.WarningCount,
             r.MassErrorPercent, r.ExitCode, r.ErrorSummary, r.LastCheckpointFile)).ToList();
     }
@@ -318,6 +580,19 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
 
         var current = DeserializeStatus(machine.TuflowRunStatusJson);
         var history = await GetHistoryAsync(hostname, take: 20, ct);
+        // Backfill Detail for already-ended runs whose ErrorSummary was never stored (pre-fix rows
+        // still have Message on the live TuflowRunStatusJson). Avoids empty Detail until a re-queue.
+        if (current is not null
+            && string.Equals(current.State, TuflowRunStates.Failed, StringComparison.OrdinalIgnoreCase)
+            && (!string.IsNullOrWhiteSpace(current.ErrorSummary) || !string.IsNullOrWhiteSpace(current.Message)))
+        {
+            var detail = !string.IsNullOrWhiteSpace(current.ErrorSummary) ? current.ErrorSummary : current.Message;
+            history = history
+                .Select(h => h.RunId == current.RunId && string.IsNullOrWhiteSpace(h.ErrorSummary)
+                    ? h with { ErrorSummary = detail }
+                    : h)
+                .ToList();
+        }
         return new TuflowMachineView(true, current, history);
     }
 
@@ -335,9 +610,11 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
     /// </summary>
     public async Task<TuflowPendingDto> GetPendingAsync(string hostname, CancellationToken ct)
     {
+        await TryDispatchQueueAsync(hostname, ct);
+
         var row = await db.Machines.AsNoTracking()
             .Where(m => m.Hostname == hostname)
-            .Select(m => new { m.PendingTuflowStartJson, m.PendingCommandsJson })
+            .Select(m => new { m.PendingTuflowStartJson, m.PendingCommandsJson, m.TuflowMaxConcurrentRuns })
             .FirstOrDefaultAsync(ct);
 
         if (row is null)
@@ -349,8 +626,173 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
         return new TuflowPendingDto
         {
             PendingTuflowStart = DeserializeStartRequest(row.PendingTuflowStartJson),
-            StopRequested = stopRequested
+            StopRequested = stopRequested,
+            MaxConcurrentRuns = Math.Max(1, row.TuflowMaxConcurrentRuns)
         };
+    }
+
+    /// <summary>
+    /// One Heimdall-launched TUFLOW at a time per host (same idea as the CMD :limit_tuflow_instances
+    /// gate, but the leftover combos go to other idle Flood machines instead of waiting on this box).
+    /// </summary>
+    async Task TryDispatchQueueAsync(string hostname, CancellationToken ct)
+    {
+        var machine = await db.Machines.FirstOrDefaultAsync(m => m.Hostname == hostname, ct);
+        if (machine is null)
+        {
+            logger.LogDebug("Queue dispatch skip {Host}: machine not in catalogue", hostname);
+            return;
+        }
+
+        if (!await IsFloodEnrolledAsync(machine.Id, ct))
+        {
+            logger.LogDebug("Queue dispatch skip {Host}: not Flood-enrolled", hostname);
+            return;
+        }
+
+        var (slotOk, slotReason) = await ExplainLaunchSlotAsync(machine, ct);
+        if (!slotOk)
+        {
+            var waiting = await queues.CountQueuedForHostAsync(machine.Id, ct);
+            // Information when work is sitting idle — otherwise Debug (every ~20s poll would spam).
+            if (waiting > 0)
+            {
+                logger.LogInformation(
+                    "Queue dispatch skip {Host} ({Ip}): {Reason} — {Waiting} Queued item(s) available (pinned+fleet)",
+                    hostname,
+                    machine.LastIp ?? "—",
+                    slotReason,
+                    waiting);
+            }
+            else
+            {
+                logger.LogDebug(
+                    "Queue dispatch skip {Host}: {Reason} (no Queued items)",
+                    hostname, slotReason);
+            }
+
+            return;
+        }
+
+        var item = await queues.TryClaimNextForHostAsync(machine.Id, ct);
+        if (item is null)
+        {
+            var stuckDispatching = await queues.CountDispatchingOrRunningAsync(ct);
+            if (stuckDispatching > 0)
+            {
+                logger.LogDebug(
+                    "Queue dispatch {Host}: eligible but nothing Queued to claim ({Active} already Dispatching/Running)",
+                    hostname, stuckDispatching);
+            }
+            return;
+        }
+
+        var runId = Guid.NewGuid().ToString("n");
+        var scenarios = TuflowQueueService.DeserializeStringList(item.ScenariosJson);
+        var events = TuflowQueueService.DeserializeStringList(item.EventsJson);
+        var nameHint = string.Equals(item.LaunchMode, TuflowLaunchModes.Cmd, StringComparison.OrdinalIgnoreCase)
+            ? (item.CmdPath ?? item.TcfPath)
+            : item.TcfPath;
+        var resolvedRunName = await ResolveRunNameAsync(machine.Id, item.RunName, nameHint, ct);
+        var now = DateTimeOffset.UtcNow;
+        var archiveTemplate = await scratchSettings.GetArchiveShareTemplateAsync(ct);
+        var archiveRoot = TuflowScratchSettingsService.ResolveArchiveRoot(
+            string.IsNullOrWhiteSpace(item.ArchiveShare) ? archiveTemplate : item.ArchiveShare,
+            machine.Hostname);
+        var useScratch = item.UseLocalScratch
+            || (string.IsNullOrWhiteSpace(item.WorkingDirectory) && machine.TuflowPreferLocalScratch);
+        // Explicit WorkingDirectory wins over scratch.
+        if (!string.IsNullOrWhiteSpace(item.WorkingDirectory))
+            useScratch = false;
+
+        var request = new TuflowStartRequestDto
+        {
+            RunId = runId,
+            RunName = resolvedRunName,
+            LaunchMode = item.LaunchMode,
+            ExePath = item.ExePath,
+            TcfPath = item.TcfPath,
+            CmdPath = item.CmdPath,
+            WorkingDirectory = item.WorkingDirectory,
+            Scenarios = scenarios,
+            Events = events,
+            ResultsFolder = item.ResultsFolder,
+            RequestedUtc = now,
+            RequestedBy = item.RequestedBy,
+            UseLocalScratch = useScratch,
+            ArchiveShare = archiveRoot,
+            AutoCleanAfterVerify = item.AutoCleanAfterVerify,
+            ScratchMinFreeGb = machine.TuflowScratchMinFreeGb > 0 ? machine.TuflowScratchMinFreeGb : 50,
+            AllowScratchOnC = machine.TuflowAllowScratchOnC
+        };
+
+        machine.PendingTuflowStartJson = JsonSerializer.Serialize(request, JsonOptions);
+        machine.TuflowRunStatusJson = JsonSerializer.Serialize(new TuflowRunStatusDto
+        {
+            RunId = runId,
+            RunName = resolvedRunName,
+            State = TuflowRunStates.Starting,
+            TcfPath = string.Equals(item.LaunchMode, TuflowLaunchModes.Cmd, StringComparison.OrdinalIgnoreCase) ? null : item.TcfPath,
+            CmdPath = item.CmdPath,
+            UpdatedUtc = now
+        }, JsonOptions);
+
+        db.TuflowRunRecords.Add(new TuflowRunRecord
+        {
+            RunId = runId,
+            RunName = resolvedRunName,
+            MachineId = machine.Id,
+            TcfPath = string.Equals(item.LaunchMode, TuflowLaunchModes.Cmd, StringComparison.OrdinalIgnoreCase)
+                ? (item.CmdPath ?? item.TcfPath)
+                : item.TcfPath,
+            CmdPath = item.CmdPath,
+            RequestedUtc = now,
+            RequestedBy = item.RequestedBy,
+            State = TuflowRunStates.Starting,
+            UpdatedUtc = now
+        });
+
+        item.RunId = runId;
+        item.RunName = resolvedRunName;
+        item.StartedUtc = now;
+
+        await db.SaveChangesAsync(ct);
+        logger.LogWarning(
+            "Dispatched queue item {ItemId} as run {RunId} on {Host} ({Ip}): {Name}",
+            item.Id, runId, hostname, machine.LastIp ?? "—", resolvedRunName);
+    }
+
+    /// <summary>
+    /// Why this host cannot (or can) take another Heimdall-launched TUFLOW right now.
+    /// Idle for dispatch ≠ “looks quiet on Live”: licenses/GPU% are not consulted.
+    /// </summary>
+    async Task<(bool Ok, string Reason)> ExplainLaunchSlotAsync(Machine machine, CancellationToken ct)
+    {
+        if (!string.IsNullOrWhiteSpace(machine.PendingTuflowStartJson))
+            return (false, "pending-tuflow-start (agent has not cleared start request yet)");
+
+        var status = DeserializeStatus(machine.TuflowRunStatusJson);
+        if (IsActiveRunState(status?.State))
+            return (false, $"heimdall-run-active ({status!.State}, run={status.RunName ?? status.RunId})");
+
+        var tuflowRunning = await db.FleetMetricSnapshots.AsNoTracking()
+            .Where(s => s.MachineId == machine.Id)
+            .OrderByDescending(s => s.Id)
+            .Select(s => (bool?)s.TuflowRunning)
+            .FirstOrDefaultAsync(ct);
+
+        if (tuflowRunning is null)
+            return (true, "ok (no fleet sample yet)");
+        if (tuflowRunning == true)
+            return (false, "fleet-snapshot TuflowRunning=true (process still detected)");
+
+        return (true, "ok");
+    }
+
+    async Task<bool> HasLaunchSlotAsync(Machine machine, CancellationToken ct)
+    {
+        var (ok, _) = await ExplainLaunchSlotAsync(machine, ct);
+        return ok;
     }
 
     /// <summary>Fleet-wide "how many licences are in use right now" summary across Flood-enrolled machines,
@@ -388,7 +830,7 @@ public class TuflowRunService(HeimdallDbContext db, FleetDashboardService fleetD
     {
         var activeStates = new[] { TuflowRunStates.Starting, TuflowRunStates.Running, TuflowRunStates.StopRequested };
         var activeRuns = await db.TuflowRunRecords.AsNoTracking()
-            .Where(r => activeStates.Contains(r.State))
+            .Where(r => activeStates.Contains(r.State) && r.EndedUtc == null)
             .Include(r => r.Machine)
             .ToListAsync(ct);
 
@@ -506,6 +948,7 @@ public sealed record TuflowRunHistoryEntry(
     string RunId,
     string RunName,
     string TcfPath,
+    string? CmdPath,
     DateTimeOffset RequestedUtc,
     string? RequestedBy,
     DateTimeOffset? StartedUtc,
@@ -522,6 +965,20 @@ public sealed record TuflowRunHistoryEntry(
 {
     public bool IsActive => TuflowRunService.IsActiveRunState(State);
     public bool IsFailure => State == TuflowRunStates.Failed;
+
+    /// <summary>Filename shown in Recent runs — prefer .cmd/.bat when this was a CMD launch.</summary>
+    public string DisplayFileName
+    {
+        get
+        {
+            var path = !string.IsNullOrWhiteSpace(CmdPath) ? CmdPath! : TcfPath;
+            try { return Path.GetFileName(path); }
+            catch { return path; }
+        }
+    }
+
+    public string? DisplayFileFullPath =>
+        !string.IsNullOrWhiteSpace(CmdPath) ? CmdPath : TcfPath;
 }
 
 /// <summary>Everything the Machine page's TUFLOW panel needs, from TuflowRunService.GetMachineViewAsync.</summary>

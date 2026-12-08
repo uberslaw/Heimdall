@@ -13,11 +13,42 @@ public static class RemoteMachineCommands
     public const string TuflowStopGraceful = "TuflowStopGraceful";
 
     /// <summary>
+    /// Force-clear the agent's local TUFLOW pointer (<c>current-run.json</c>) after dashboard abandon.
+    /// Does not wait for a graceful checkpoint; use when Starting is stuck or Force clear was used.
+    /// </summary>
+    public const string TuflowClearRun = "TuflowClearRun";
+
+    /// <summary>
     /// Silent client self-update: agent downloads the published pack from the API and replaces
     /// HeimdallAgent files (service restart only — never logoff/reboot). Payload is
     /// AgentConfigDto.PendingClientUpdate.
     /// </summary>
     public const string UpdateClient = "UpdateClient";
+
+    /// <summary>
+    /// Restart the HeimdallAgent Windows service (detached sc stop/start — not TermService/RDS).
+    /// </summary>
+    public const string RestartAgent = "RestartAgent";
+
+    /// <summary>
+    /// Delete staging deposits only: %ProgramData%\Heimdall\update\ and C:\Temp\Heimdall-Client*
+    /// (legacy bare folder plus versioned Heimdall-Client-v* / timestamped deposits).
+    /// Never touches Program Files Agent, queue, secrets, logs, or tuflow-runs.
+    /// </summary>
+    public const string CleanupClientStaging = "CleanupClientStaging";
+
+    /// <summary>
+    /// Download the current API client pack zip and extract to
+    /// C:\Temp\Heimdall-Client-v{version}-{yyyyMMdd-HHmmss} for manual Install.lnk —
+    /// does not replace the running agent. Version comes from PendingClientDeposit / pack VERSION.json.
+    /// </summary>
+    public const string DepositClientPack = "DepositClientPack";
+
+    /// <summary>
+    /// Rewrite Program Files agent appsettings.json Heimdall:ApiBaseUrl, then restart the service.
+    /// Payload is AgentConfigDto.PendingApiBaseUrl.
+    /// </summary>
+    public const string SetApiBaseUrl = "SetApiBaseUrl";
 }
 
 /// <summary>Result of a single agent command execution attempt (success or failure).</summary>

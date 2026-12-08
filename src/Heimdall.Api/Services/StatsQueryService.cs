@@ -75,6 +75,31 @@ public sealed class StatsQueryService(HeimdallDbContext db, ConfigService config
         );
     }
 
+    /// <summary>Session-occupied % of wall clock for one host in [fromUtc, toUtc].</summary>
+    public async Task<double> QueryMachineUtilisationPctAsync(
+        string hostname,
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        CancellationToken ct = default)
+    {
+        var host = hostname.Trim();
+        var machine = await db.Machines.AsNoTracking()
+            .FirstOrDefaultAsync(m => m.Hostname == host, ct);
+        if (machine is null)
+            return 0;
+
+        var now = DateTimeOffset.UtcNow;
+        var sessions = (await db.Sessions.AsNoTracking().ToListAsync(ct))
+            .Where(s => s.MachineId == machine.Id
+                        && s.StartedAtUtc < toUtc
+                        && (s.EndedAtUtc ?? s.LastObservedUtc) >= fromUtc)
+            .ToList();
+
+        var windowSeconds = Math.Max(1, (toUtc - fromUtc).TotalSeconds);
+        var occupied = sessions.Sum(s => SessionOverlapSeconds(s, fromUtc, toUtc, now));
+        return Math.Clamp(occupied / windowSeconds * 100.0, 0, 100);
+    }
+
     public async Task<MachineDetailSnapshot?> QueryMachineDetailAsync(
         string hostname,
         DateTimeOffset fromUtc,
@@ -136,7 +161,7 @@ public sealed class StatsQueryService(HeimdallDbContext db, ConfigService config
 
         var lastSession = allSessions.OrderByDescending(s => s.LastObservedUtc).FirstOrDefault();
         var (lastUserDepartedUtc, lastUserStillLoggedIn) = ResolveLastUserDeparture(lastSession);
-        var onlineCutoff = now.AddMinutes(-5);
+        var onlineCutoff = now.Add(-RemoteMachineService.OnlineWindow);
 
         var runs = FilterRunsInWindow(
             (await db.ProcessRuns.AsNoTracking().ToListAsync(ct))
@@ -422,6 +447,66 @@ public sealed class StatsQueryService(HeimdallDbContext db, ConfigService config
             .OrderByDescending(r => r.TotalOpenSeconds)
             .ToList();
 
+        // SQLite cannot ORDER BY DateTimeOffset — filter/sort in memory.
+        var catalogEntries = (await db.ProcessCatalogEntries.AsNoTracking()
+                .Where(e => e.ProcessName == process)
+                .ToListAsync(ct))
+            .OrderByDescending(e => e.LastSeenUtc)
+            .ToList();
+
+        var assignment = await db.ProcessGroupAssignments.AsNoTracking()
+            .FirstOrDefaultAsync(a => a.ProcessName == process, ct);
+
+        var soeHit = await db.SoeApps.AsNoTracking()
+            .AnyAsync(s => s.ProcessName == process, ct);
+        var userMap = new Dictionary<string, AppGroup>(StringComparer.OrdinalIgnoreCase);
+        if (assignment is not null)
+            userMap[process] = assignment.Group;
+        var classCtx = new ProcessClassificationContext
+        {
+            UserAssignments = userMap,
+            SoeProcessNames = soeHit
+                ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) { process }
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        };
+        var classification = ProcessClassification.Classify(process, classCtx).Group;
+
+        var catalogPaths = catalogEntries
+            .Select(e => new AppCatalogPathRow(
+                e.Id,
+                string.IsNullOrWhiteSpace(e.ExecutablePath) ? null : e.ExecutablePath,
+                e.FileVersion ?? e.ProductVersion ?? e.ManualVersion,
+                e.CompanyName,
+                e.FileDescription,
+                e.LastSeenUtc,
+                e.SeenCount))
+            .ToList();
+
+        // Also surface recent run paths not yet in catalog.
+        var knownPaths = catalogPaths
+            .Select(p => p.ExecutablePath ?? "")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in runs
+            .Select(r => r.ExecutablePath)
+            .Where(p => !string.IsNullOrWhiteSpace(p))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(p => !knownPaths.Contains(p!))
+            .Take(10))
+        {
+            catalogPaths.Add(new AppCatalogPathRow(0, path, null, null, null, null, 0));
+        }
+
+        var description = FirstNonEmpty(
+            assignment?.Description,
+            catalogEntries.Select(e => e.Description));
+        var fileDescription = FirstNonEmpty(null, catalogEntries.Select(e => e.FileDescription));
+        var companyName = FirstNonEmpty(null, catalogEntries.Select(e => e.CompanyName));
+        var category = FirstNonEmpty(null, catalogEntries.Select(e => e.Category));
+        var subcategory = FirstNonEmpty(null, catalogEntries.Select(e => e.Subcategory));
+        var suggested = catalogEntries.FirstOrDefault(e => e.SuggestedGroup is not null);
+        var suggestedGroup = suggested?.SuggestedGroup;
+        var suggestionReason = suggested?.SuggestionReason;
+
         return new ApplicationDetailSnapshot(
             ProcessName: process,
             DisplayName: displayNames.GetValueOrDefault(process, process),
@@ -436,7 +521,232 @@ public sealed class StatsQueryService(HeimdallDbContext db, ConfigService config
             Users: userRows,
             MachineFilterOptions: machineFilterOptions,
             FromUtc: fromUtc,
+            ToUtc: toUtc,
+            CatalogPaths: catalogPaths,
+            Description: description,
+            FileDescription: fileDescription,
+            CompanyName: companyName,
+            Category: category,
+            Subcategory: subcategory,
+            Classification: classification,
+            SuggestedGroup: suggestedGroup,
+            SuggestionReason: suggestionReason);
+    }
+
+    /// <summary>
+    /// Estate-wide user detail: machines by active time, top apps, session averages, DoW + hour-of-day patterns.
+    /// </summary>
+    public async Task<UserDetailSnapshot?> QueryUserDetailAsync(
+        string username,
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(username))
+            return null;
+
+        var raw = username.Trim();
+        var matchKeys = UserMatchKeys(raw, null).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (matchKeys.Count == 0)
+            return null;
+
+        var now = DateTimeOffset.UtcNow;
+        var machines = await db.Machines.AsNoTracking().ToListAsync(ct);
+        var hostnameById = machines.ToDictionary(m => m.Id, m => m.Hostname);
+        var displayNames = await BuildDisplayNameMapAsync(ct);
+
+        var sessions = FilterSessionsInWindow(
+                await db.Sessions.AsNoTracking().ToListAsync(ct),
+                fromUtc,
+                toUtc)
+            .Where(s => MatchesUserKeys(s.Username, s.Domain, matchKeys))
+            .ToList();
+
+        var runs = FilterRunsInWindow(
+                await db.ProcessRuns.AsNoTracking().ToListAsync(ct),
+                fromUtc,
+                toUtc)
+            .Where(r => MatchesUserKeys(r.Username, null, matchKeys))
+            .ToList();
+
+        if (sessions.Count == 0 && runs.Count == 0)
+        {
+            var displayEmpty = Heimdall.Shared.UsernameDisplay.Format(raw);
+            return new UserDetailSnapshot(
+                Username: raw,
+                DisplayName: string.IsNullOrWhiteSpace(displayEmpty) ? raw : displayEmpty,
+                TeamName: await ResolveTeamNameAsync(raw, ct),
+                SessionCount: 0,
+                ActiveSeconds: 0,
+                DisconnectedSeconds: 0,
+                AvgSessionActiveSeconds: 0,
+                AvgSessionInactiveSeconds: 0,
+                DistinctDays: 0,
+                Machines: [],
+                Apps: [],
+                DayOfWeek: Enumerable.Range(0, 7)
+                    .Select(i => new UserTimeBucket(((DayOfWeek)i).ToString(), 0, 0))
+                    .ToList(),
+                HourOfDay: Enumerable.Range(0, 24)
+                    .Select(h => new UserTimeBucket($"{h:00}:00", 0, 0))
+                    .ToList(),
+                FromUtc: fromUtc,
+                ToUtc: toUtc);
+        }
+
+        long totalActive = 0, totalDisc = 0;
+        var byMachine = new Dictionary<int, (long Active, long Disc, int Sessions, int Local, int Rdp)>();
+        var byDow = new double[7];
+        var byHour = new double[24];
+        var dowSessions = new int[7];
+
+        foreach (var s in sessions)
+        {
+            var (active, disc) = SessionMetricsInWindow(s, fromUtc, toUtc, now);
+            totalActive += active;
+            totalDisc += disc;
+
+            var slot = byMachine.GetValueOrDefault(s.MachineId);
+            slot.Active += active;
+            slot.Disc += disc;
+            slot.Sessions += 1;
+            if (s.SessionType == SessionType.Local) slot.Local += 1;
+            else slot.Rdp += 1;
+            byMachine[s.MachineId] = slot;
+
+            var start = s.StartedAtUtc < fromUtc ? fromUtc : s.StartedAtUtc;
+            var end = s.EndedAtUtc ?? now;
+            if (end > toUtc) end = toUtc;
+            if (end > start && active > 0)
+            {
+                var localStart = start.ToLocalTime();
+                byDow[(int)localStart.DayOfWeek] += active;
+                dowSessions[(int)localStart.DayOfWeek] += 1;
+                AddActiveToLocalHours(byHour, start, end, active);
+            }
+        }
+
+        var sessionCount = sessions.Count;
+        var avgActive = sessionCount == 0 ? 0 : (double)totalActive / sessionCount;
+        var avgInactive = sessionCount == 0 ? 0 : (double)totalDisc / sessionCount;
+        var distinctDays = sessions
+            .Select(s => s.StartedAtUtc.ToLocalTime().Date)
+            .Distinct()
+            .Count();
+
+        var machineRows = byMachine
+            .Select(kv =>
+            {
+                var host = hostnameById.GetValueOrDefault(kv.Key) ?? $"#{kv.Key}";
+                return new UserMachineUsageRow(
+                    Hostname: host,
+                    SessionCount: kv.Value.Sessions,
+                    ActiveSeconds: kv.Value.Active,
+                    DisconnectedSeconds: kv.Value.Disc,
+                    LocalCount: kv.Value.Local,
+                    RdpCount: kv.Value.Rdp);
+            })
+            .OrderByDescending(m => m.ActiveSeconds)
+            .ThenByDescending(m => m.SessionCount)
+            .ThenBy(m => m.Hostname, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var appRows = runs
+            .GroupBy(r => r.ProcessName, StringComparer.OrdinalIgnoreCase)
+            .Select(g =>
+            {
+                var group = g.ToList();
+                var openSec = ProcessRunMetrics.UnionDurationSeconds(group, fromUtc, toUtc);
+                return new UserAppUsageRow(
+                    ProcessName: g.Key,
+                    DisplayName: displayNames.GetValueOrDefault(g.Key, g.Key),
+                    RunCount: group.Count,
+                    TotalOpenSeconds: openSec,
+                    UniqueMachines: group.Select(r => r.MachineId).Distinct().Count(),
+                    LastUsedUtc: group.Max(r => r.LastSeenAtUtc));
+            })
+            .OrderByDescending(a => a.TotalOpenSeconds)
+            .ThenBy(a => a.DisplayName, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var dowLabels = new[] { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+        // Present Mon→Sun for readability.
+        var dowOrder = new[] { 1, 2, 3, 4, 5, 6, 0 };
+        var dayRows = dowOrder
+            .Select(i => new UserTimeBucket(dowLabels[i], byDow[i], dowSessions[i]))
+            .ToList();
+        var hourRows = Enumerable.Range(0, 24)
+            .Select(h => new UserTimeBucket($"{h:00}:00", byHour[h], 0))
+            .ToList();
+
+        var display = Heimdall.Shared.UsernameDisplay.Format(raw);
+        if (string.IsNullOrWhiteSpace(display))
+            display = raw;
+
+        // Prefer a domain\user key seen in sessions for stable title when route was bare.
+        var canonical = sessions
+            .Select(s => NormalizeUser(s.Username, s.Domain))
+            .FirstOrDefault(u => !string.IsNullOrWhiteSpace(u) && !string.Equals(u, "unknown", StringComparison.OrdinalIgnoreCase))
+            ?? raw;
+
+        return new UserDetailSnapshot(
+            Username: canonical,
+            DisplayName: Heimdall.Shared.UsernameDisplay.Format(canonical) is { Length: > 0 } d ? d : display,
+            TeamName: await ResolveTeamNameAsync(canonical, ct),
+            SessionCount: sessionCount,
+            ActiveSeconds: totalActive,
+            DisconnectedSeconds: totalDisc,
+            AvgSessionActiveSeconds: avgActive,
+            AvgSessionInactiveSeconds: avgInactive,
+            DistinctDays: distinctDays,
+            Machines: machineRows,
+            Apps: appRows,
+            DayOfWeek: dayRows,
+            HourOfDay: hourRows,
+            FromUtc: fromUtc,
             ToUtc: toUtc);
+    }
+
+    private async Task<string?> ResolveTeamNameAsync(string username, CancellationToken ct)
+    {
+        var keys = UserMatchKeys(username, null).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (keys.Count == 0) return null;
+
+        var people = await db.PersonTeams.AsNoTracking()
+            .Include(p => p.Team)
+            .ToListAsync(ct);
+        foreach (var p in people)
+        {
+            if (UserMatchKeys(p.Username, p.Domain).Any(keys.Contains))
+                return p.Team.Name;
+        }
+
+        return null;
+    }
+
+    private static bool MatchesUserKeys(string username, string? domain, HashSet<string> keys) =>
+        UserMatchKeys(username, domain).Any(keys.Contains);
+
+    /// <summary>Distribute active seconds across local-time hours spanned by [start, end).</summary>
+    private static void AddActiveToLocalHours(double[] byHour, DateTimeOffset startUtc, DateTimeOffset endUtc, double activeSeconds)
+    {
+        if (activeSeconds <= 0 || endUtc <= startUtc) return;
+        var start = startUtc.ToLocalTime();
+        var end = endUtc.ToLocalTime();
+        var wall = (end - start).TotalSeconds;
+        if (wall <= 0) return;
+
+        var cursor = start;
+        while (cursor < end)
+        {
+            var hourStart = new DateTimeOffset(cursor.Year, cursor.Month, cursor.Day, cursor.Hour, 0, 0, cursor.Offset);
+            var nextHour = hourStart.AddHours(1);
+            if (nextHour > end) nextHour = end;
+            var sliceWall = (nextHour - cursor).TotalSeconds;
+            if (sliceWall <= 0) break;
+            byHour[cursor.Hour] += activeSeconds * (sliceWall / wall);
+            cursor = nextHour;
+        }
     }
 
     public async Task<StatsScopeOptions> GetScopeOptionsAsync(CancellationToken ct = default)
@@ -702,10 +1012,33 @@ public sealed class StatsQueryService(HeimdallDbContext db, ConfigService config
 
     private async Task<Dictionary<string, string>> BuildDisplayNameMapAsync(CancellationToken ct)
     {
-        var known = await db.KnownApps.AsNoTracking().ToListAsync(ct);
         var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var app in known)
-            map[app.ProcessName] = app.DisplayName;
+
+        var catalog = await db.ProcessCatalogEntries.AsNoTracking()
+            .Where(c => c.DisplayName != null && c.DisplayName != "")
+            .Select(c => new { c.ProcessName, c.DisplayName, c.LastSeenUtc })
+            .ToListAsync(ct);
+        foreach (var row in catalog
+                     .GroupBy(c => c.ProcessName, StringComparer.OrdinalIgnoreCase)
+                     .Select(g => g.OrderByDescending(x => x.LastSeenUtc).First()))
+        {
+            if (!string.IsNullOrWhiteSpace(row.DisplayName))
+                map[row.ProcessName] = row.DisplayName!;
+        }
+
+        var listEntries = await db.AppListEntries.AsNoTracking()
+            .Where(e => e.DisplayName != null && e.DisplayName != "")
+            .Select(e => new { e.ProcessName, e.DisplayName })
+            .ToListAsync(ct);
+        foreach (var e in listEntries)
+        {
+            if (string.IsNullOrWhiteSpace(e.DisplayName))
+                continue;
+            // Catalog wins when already set; otherwise App list entry.
+            if (!map.ContainsKey(e.ProcessName))
+                map[e.ProcessName] = e.DisplayName!;
+        }
+
         return map;
     }
 
@@ -716,6 +1049,199 @@ public sealed class StatsQueryService(HeimdallDbContext db, ConfigService config
         if (username.Contains('\\') || string.IsNullOrWhiteSpace(domain))
             return username.Trim();
         return $"{domain.Trim()}\\{username.Trim()}";
+    }
+
+    private static string? FirstNonEmpty(string? preferred, IEnumerable<string?>? candidates = null)
+    {
+        if (!string.IsNullOrWhiteSpace(preferred))
+            return preferred.Trim();
+        if (candidates is null)
+            return null;
+        foreach (var c in candidates)
+        {
+            if (!string.IsNullOrWhiteSpace(c))
+                return c.Trim();
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Period cards on Machine page: session mix, top users, top CPU/GPU apps, top disk apps + machine net.
+    /// </summary>
+    public async Task<MachinePeriodStatsCards?> QueryMachinePeriodStatsAsync(
+        string hostname,
+        DateTimeOffset fromUtc,
+        DateTimeOffset toUtc,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(hostname))
+            return null;
+
+        var host = hostname.Trim();
+        var machine = await db.Machines.AsNoTracking()
+            .FirstOrDefaultAsync(m => m.Hostname == host, ct);
+        if (machine is null)
+            return null;
+
+        var sessions = (await db.Sessions.AsNoTracking()
+                .Where(s => s.MachineId == machine.Id)
+                .ToListAsync(ct))
+            .Where(s => s.StartedAtUtc < toUtc && (s.EndedAtUtc ?? s.LastObservedUtc) >= fromUtc)
+            .ToList();
+
+        var sessionSummary = new MachineSessionSummary(
+            sessions.Count,
+            sessions.Count(s => s.SessionType == SessionType.Local),
+            sessions.Count(s => s.SessionType == SessionType.Rdp),
+            sessions.Count(s => s.State != SessionState.Ended));
+
+        var topUsers = sessions
+            .GroupBy(s => NormalizeUser(s.Username, s.Domain), StringComparer.OrdinalIgnoreCase)
+            .Select(g => new MachineStatsRankRow(
+                Label: Heimdall.Shared.UsernameDisplay.Format(g.Key),
+                Detail: g.Count() == 1 ? "1 session" : $"{g.Count()} sessions",
+                SortValue: g.Count()))
+            .OrderByDescending(r => r.SortValue)
+            .ThenBy(r => r.Label, StringComparer.OrdinalIgnoreCase)
+            .Take(3)
+            .ToList();
+
+        var displayNames = await BuildDisplayNameMapAsync(ct);
+        var snaps = await FleetSnapshotQuery.LoadForMachinesAsync(db, [machine.Id], fromUtc, toUtc, ct);
+        snaps = snaps.OrderBy(s => s.SampledAtUtc).ToList();
+
+        var cpuGpuWeights = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        var diskWeights = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        double netRxBytes = 0;
+        double netTxBytes = 0;
+        var hasFleetProcess = false;
+
+        for (var i = 0; i < snaps.Count; i++)
+        {
+            var s = snaps[i];
+            if (s.SampledAtUtc < fromUtc || s.SampledAtUtc >= toUtc)
+                continue;
+
+            var dtSec = FleetSampleDtSeconds(snaps, i);
+            var dtH = dtSec / 3600.0;
+            netRxBytes += (s.NetworkInMBps ?? 0) * dtSec * 1024 * 1024;
+            netTxBytes += (s.NetworkOutMBps ?? 0) * dtSec * 1024 * 1024;
+
+            foreach (var p in DeserializeTopProcesses(s.TopCpuProcessesJson))
+            {
+                var piece = Math.Max(0, p.Value) / 100.0 * dtH;
+                if (piece <= 0) continue;
+                hasFleetProcess = true;
+                cpuGpuWeights[p.ProcessName] = cpuGpuWeights.GetValueOrDefault(p.ProcessName) + piece;
+            }
+
+            foreach (var p in DeserializeTopProcesses(s.TopGpuProcessesJson))
+            {
+                var piece = Math.Max(0, p.Value) / 100.0 * dtH;
+                if (piece <= 0) continue;
+                hasFleetProcess = true;
+                cpuGpuWeights[p.ProcessName] = cpuGpuWeights.GetValueOrDefault(p.ProcessName) + piece;
+            }
+
+            foreach (var p in DeserializeTopProcesses(s.TopDiskReadProcessesJson)
+                         .Concat(DeserializeTopProcesses(s.TopDiskWriteProcessesJson)))
+            {
+                var piece = Math.Max(0, p.Value) * dtSec; // Value = bytes/sec
+                if (piece <= 0) continue;
+                hasFleetProcess = true;
+                diskWeights[p.ProcessName] = diskWeights.GetValueOrDefault(p.ProcessName) + piece;
+            }
+        }
+
+        if (!hasFleetProcess)
+        {
+            var runs = FilterRunsInWindow(
+                await db.ProcessRuns.AsNoTracking().Where(r => r.MachineId == machine.Id).ToListAsync(ct),
+                fromUtc,
+                toUtc);
+
+            foreach (var g in runs.GroupBy(r => r.ProcessName, StringComparer.OrdinalIgnoreCase))
+            {
+                var group = g.ToList();
+                var openSec = ProcessRunMetrics.UnionDurationSeconds(group, fromUtc, toUtc);
+                var peakCpu = group.Where(r => r.PeakCpuPercent.HasValue).Select(r => r.PeakCpuPercent!.Value).DefaultIfEmpty(0).Max();
+                var peakGpu = group.Where(r => r.PeakGpuPercent.HasValue).Select(r => r.PeakGpuPercent!.Value).DefaultIfEmpty(0).Max();
+                var computeH = Math.Max(peakCpu, peakGpu) / 100.0 * (openSec / 3600.0);
+                if (computeH > 0)
+                    cpuGpuWeights[g.Key] = computeH;
+
+                var disk = group.Sum(r => (r.DiskReadBytes ?? 0) + (r.DiskWriteBytes ?? 0));
+                if (disk > 0)
+                    diskWeights[g.Key] = disk;
+            }
+        }
+
+        string AppLabel(string processName) =>
+            displayNames.TryGetValue(processName, out var dn) && !string.IsNullOrWhiteSpace(dn)
+                ? dn
+                : processName;
+
+        var topCompute = cpuGpuWeights
+            .OrderByDescending(kv => kv.Value)
+            .Take(3)
+            .Select(kv => new MachineStatsRankRow(
+                Label: AppLabel(kv.Key),
+                Detail: MachineUtilisationService.FormatHoursCompact(kv.Value) + "h CPU/GPU",
+                SortValue: kv.Value))
+            .ToList();
+
+        var topDisk = diskWeights
+            .OrderByDescending(kv => kv.Value)
+            .Take(3)
+            .Select(kv => new MachineStatsRankRow(
+                Label: AppLabel(kv.Key),
+                Detail: MachineUtilisationService.FormatBytesCompact(kv.Value) + " disk",
+                SortValue: kv.Value))
+            .ToList();
+
+        var netDetail = (netRxBytes > 0 || netTxBytes > 0)
+            ? $"Net Rx {MachineUtilisationService.FormatBytesCompact(netRxBytes)} · Tx {MachineUtilisationService.FormatBytesCompact(netTxBytes)}"
+            : null;
+
+        return new MachinePeriodStatsCards(
+            Sessions: sessionSummary,
+            TopUsers: topUsers,
+            TopComputeApps: topCompute,
+            TopIoApps: topDisk,
+            NetworkSummary: netDetail);
+    }
+
+    private static double FleetSampleDtSeconds(IReadOnlyList<FleetMetricSnapshot> snaps, int i)
+    {
+        var interval = MachineUtilisationService.SampleInterval.TotalSeconds;
+        double dt = interval;
+        if (i + 1 < snaps.Count)
+        {
+            dt = (snaps[i + 1].SampledAtUtc - snaps[i].SampledAtUtc).TotalSeconds;
+            if (dt <= 0 || dt > interval * 4)
+                dt = interval;
+        }
+
+        return dt;
+    }
+
+    private static readonly System.Text.Json.JsonSerializerOptions TopProcessJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
+    private static List<TopProcessSampleDto> DeserializeTopProcesses(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json) || json == "[]")
+            return [];
+        try
+        {
+            return System.Text.Json.JsonSerializer.Deserialize<List<TopProcessSampleDto>>(json, TopProcessJsonOptions) ?? [];
+        }
+        catch
+        {
+            return [];
+        }
     }
 }
 
@@ -796,6 +1322,18 @@ public sealed record MachineSessionSummary(
     int RdpCount,
     int OpenCount);
 
+public sealed record MachineStatsRankRow(
+    string Label,
+    string Detail,
+    double SortValue);
+
+public sealed record MachinePeriodStatsCards(
+    MachineSessionSummary Sessions,
+    IReadOnlyList<MachineStatsRankRow> TopUsers,
+    IReadOnlyList<MachineStatsRankRow> TopComputeApps,
+    IReadOnlyList<MachineStatsRankRow> TopIoApps,
+    string? NetworkSummary);
+
 public sealed record AppFilterOption(
     string ProcessName,
     string DisplayName,
@@ -816,7 +1354,25 @@ public sealed record ApplicationDetailSnapshot(
     IReadOnlyList<AppUserUsageRow> Users,
     IReadOnlyList<string> MachineFilterOptions,
     DateTimeOffset FromUtc,
-    DateTimeOffset ToUtc);
+    DateTimeOffset ToUtc,
+    IReadOnlyList<AppCatalogPathRow> CatalogPaths,
+    string? Description,
+    string? FileDescription,
+    string? CompanyName,
+    string? Category,
+    string? Subcategory,
+    AppGroup Classification,
+    AppGroup? SuggestedGroup,
+    string? SuggestionReason);
+
+public sealed record AppCatalogPathRow(
+    int CatalogEntryId,
+    string? ExecutablePath,
+    string? Version,
+    string? CompanyName,
+    string? FileDescription,
+    DateTimeOffset? LastSeenUtc,
+    int SeenCount);
 
 public sealed record AppMachineUsageRow(
     string Hostname,
@@ -874,3 +1430,41 @@ public sealed record SessionDetailRow(
     string? ClientAddress,
     bool HadAppActivityWhileDisconnected,
     IReadOnlyList<string> AppProcesses);
+
+public sealed record UserDetailSnapshot(
+    string Username,
+    string DisplayName,
+    string? TeamName,
+    int SessionCount,
+    long ActiveSeconds,
+    long DisconnectedSeconds,
+    double AvgSessionActiveSeconds,
+    double AvgSessionInactiveSeconds,
+    int DistinctDays,
+    IReadOnlyList<UserMachineUsageRow> Machines,
+    IReadOnlyList<UserAppUsageRow> Apps,
+    IReadOnlyList<UserTimeBucket> DayOfWeek,
+    IReadOnlyList<UserTimeBucket> HourOfDay,
+    DateTimeOffset FromUtc,
+    DateTimeOffset ToUtc);
+
+public sealed record UserMachineUsageRow(
+    string Hostname,
+    int SessionCount,
+    long ActiveSeconds,
+    long DisconnectedSeconds,
+    int LocalCount,
+    int RdpCount);
+
+public sealed record UserAppUsageRow(
+    string ProcessName,
+    string DisplayName,
+    int RunCount,
+    double TotalOpenSeconds,
+    int UniqueMachines,
+    DateTimeOffset LastUsedUtc);
+
+public sealed record UserTimeBucket(
+    string Label,
+    double ActiveSeconds,
+    int SessionCount);
