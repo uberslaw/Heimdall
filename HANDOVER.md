@@ -25,10 +25,10 @@
 | Item | Status |
 |------|--------|
 | **Branch** | `main` (canonical). Prefer `origin/main` for cross-machine continuity. |
-| **Historical Dashboard / Flood hub** | **Shipped** — always-on 30s fleet snapshots for all clients; Flood enrollment gates TUFLOW control + Flood-scoped analytics only |
-| **Fleet console** | **Shipped** — `/Fleet` shell with lazy tabs (Computers, Live, Sessions, Online status, Client version, Cost, Stats) |
+| **Flood hub** | **Shipped** — always-on ~30s fleet snapshots for every known Machine; Flood enrollment (`FleetDashboardMachines`) gates TUFLOW control + Flood-scoped analytics only |
+| **Fleet console** | **Shipped** — `/Fleet` shell with lazy tabs (All computers, Live, Sessions, Online status, Client version, Cost, Stats). Metric cells drill down to process / person / day. |
 | **Client silent deploy** | **Shipped** — Fleet → Client version; baseline integer version **3** = first `UpdateClient`-capable build |
-| **Docs audit** | In-app **Help** + `docs/CLIENT.md` are the operator references; keep repo markdown aligned when shipping UI |
+| **Docs audit** | In-app **Help** + `docs/CLIENT.md` are the operator references. Keep README / this file aligned when shipping UI (Fleet, Flood, Teams, util drill-down). |
 
 ### Setup UX (on main)
 
@@ -81,7 +81,7 @@ POC **workstation usage tracker** to justify modelling / remote machine cost ver
 
 Three pieces:
 
-1. **Agent** — Windows Service: sessions, processes, heartbeats, hardware, **30s fleet snapshots** (all clients), optional Staff live sampling, TUFLOW launcher on Flood-enrolled hosts
+1. **Agent** — Windows Service that collects sessions, processes, heartbeats, hardware inventory, OS install signals, MachineGuid / SMBIOS UUID; optional viewer-triggered live resource sampling (Staff Access); **always-on ~30s fleet snapshots** for every known Machine (top processes included for util drill-down); TUFLOW launcher on Flood-enrolled hosts
 2. **ASP.NET Core Razor Pages API + dashboard** — ingest, config, analytics UI
 3. **SQLite** — POC database (no SQL Server)
 
@@ -153,21 +153,25 @@ Legacy URLs (`/`, `/Ops`, `/Clients`, `/HistoricalDashboard`, …) redirect into
 
 ## Features shipped (summary)
 
+Menu layout is in **Dashboard navigation** above (`/Ops` redirects into Fleet).
+
 | Area | What it does |
 |------|----------------|
-| **Fleet / Computers** | Team sections; Active/Idle/Off status; period util; clickable metric drill-down; fleet-snapshot-backed GPU/CPU/IO columns |
-| **Fleet / Live** | Estate-wide 30s gauges; auto-refresh; TUFLOW Active/Idle when detected |
-| **Flood hub** | Enrollment allowlist; Live/Historical for enrolled hosts; Fleet Sims; machine Chart.js detail |
+| **Fleet → All computers** | Team-grouped estate; Active/Idle/Off; util period; click metric cells for **process / person / day** drill-down; fleet-snapshot-backed GPU/CPU/IO; **Reimaged** badge when MachineGuid changed |
+| **Fleet → Live** | Estate-wide live gauges from always-on ~30s samples; auto-refresh; TUFLOW Active/Idle when detected |
+| **Fleet → Online status** | RDP/RDS health, ping from API host, Connect `.rdp`, Restart RDS via agent queue |
+| **Flood hub** | Flood-allowlist Live / Historical / Enrollment + Fleet Sims (`/FleetSimProgress`); machine Chart.js detail. Enrollment does **not** gate estate-wide util sampling. **TUFLOW Runs** is a separate Flood nav link |
 | **TUFLOW Runs** | Queue start/stop on enrolled hosts; ~20s agent poll; TuflowLauncher in client pack |
-| **Sessions** | Period + location filter; drill-down; duration display |
-| **App lists + Discovery** | Track/ignore via lists; catalog; changelog; Analyze PC (approval-gated) |
-| **Teams** | People/machines; app-list links; optional Entra sync |
-| **Staff Access** | Public-facing teams; bookings; `.rdp` Connect; optional Negotiate |
-| **Remote Access Groups** | Staff ↔ machine membership |
-| **Client version** | Pack + silent Deploy; bootstrap pre-v3 via Install.lnk |
-| **Finance** | Hardware catalog + software license costs + $/hour metrics |
-| **Cost / Socratize / Stats** | Hardware cost focus; machine brief; scoped analytics |
-| **Theme / DB mode** | Custom themes; Live vs Sandbox browse — **ingest always Live** |
+| **Sessions** | Local vs RDP; period + location filter; Team column when mapped; drill-down; duration display |
+| **App lists + Discovery** | Track/ignore via lists; catalog; changelog; Analyze PC (approval-gated — **no silent auto-track**); inventory request; classification CSV |
+| **Teams** | List-first hub under **Applications → Teams**: people, machines, track/ignore app lists, machine overrides; CSV import; optional Entra Graph sync (Admin → Auth) |
+| **Staff Access** | Public-facing team RDP pool + bookings; restricted live metrics; `.rdp` Connect; optional Windows Negotiate |
+| **Remote Access Groups** | Staff email ↔ machine membership (+ favourite processes) |
+| **Client version** | Agent version vs published pack; silent Deploy; bootstrap pre-v3 via Install.lnk |
+| **Finance / Utilization** | Hardware catalog, software license costs, and $/hour metrics. App license $/yr is secondary to hardware purchase cost |
+| **Cost / Socratize / Stats** | Hardware purchase cost (user vs `ops.` support hours, PSU watts manual only, reimage identity); per-machine cost brief; scoped analytics |
+| **Theme / DB mode** | Custom themes; Live vs Sandbox (`heimdall-dev.db`) browse — **ingest always Live** |
+| **Metric thresholds** | Config → agents; per-process ProcessRun GPU/disk columns still often empty; **fleet samples** (estate-wide) + Staff live sampling populate util / Live / Flood views |
 
 In-app **Admin → Help** has the full page-by-page guide.
 
@@ -182,31 +186,42 @@ In-app **Admin → Help** has the full page-by-page guide.
 | **localhost vs hostname** | Prod service DB is `%ProgramData%\Heimdall\heimdall.db`. Dev `dotnet run` often uses sandbox in repo folder. Use hostname URL for prod. |
 | **Flood enrollment ≠ sampling** | All heartbeating agents get fleet snapshots. Enrollment only for TUFLOW ops + Flood analytics scope. |
 | **Pre-v3 agents** | Silent Deploy fails until one manual Install.lnk / Setup push. |
-| **NuGet offline-only** | Pack fails NU1101 — need nuget.org or mirror. |
-| **PSU / power draw** | Rated W manual only; live draw not collected. |
-| **ProcessRun GPU/disk peaks** | Often empty in Stats; use fleet snapshots / Flood views. |
-| **SQLite DateTimeOffset** | Some queries filter/order in memory when EF translation fails. |
+| **NuGet offline-only** | Pack/publish fails NU1101 if only VS Offline Packages. Need nuget.org (or mirror). |
+| **Docs vs pack folder** | `docs\portable-client\` = docs; `dist\Heimdall-Client\` = real pack after SUCCESS. |
+| **PS 5.1 + UTF-8** | Em-dashes without BOM broke install scripts historically; pack scripts use BOM/ASCII-safe text. |
+| **Mojibake usernames** | Encoding fix shipped; **restart agent**. Repair DB with `scripts\Repair-SessionMojibake.ps1`. |
+| **RDP vs local** | Classify by **protocol** first (then RDP-/ICA- WinStation, then ClientName/Address). Console alone must not force Local. |
+| **PSU / power draw** | Rated wattage = manual. Live draw = **not** collected. |
+| **OS InstallDate** | Feature updates often rewrite WMI/registry InstallDate — show both signals on Cost. |
+| **ProcessRun GPU/disk** | Stats ranking columns for ProcessRun peaks may stay empty; use Fleet Computers drill-down / Fleet → Live / Flood analytics / Staff live sampling for GPU/disk util. |
+| **Dell / HP warranty API** | Not wired — official APIs later; **no scraping**. |
+| **SQLite + DateTimeOffset** | Prefer filter/order in memory where EF translation is unreliable. |
+| **Wrong folder** | Use the RepoSync clone (`C:\Heimdall` or `C:\Users\christopher.owen\Cursor\Heimdall`), not an unrelated checkout. |
+| **POC auth** | Agent = API key; admin dashboard = open on LAN; Staff Access optional Windows auth (INSTALL.md). Teams membership can use Entra Graph (not site SSO). |
 | **Redeploy API** | `install-api.ps1` can overwrite Program Files appsettings — preserve StaffAccess / AdminEmails intentionally. |
 
 ---
 
 ## Product decisions / naming
 
-1. **Socratize** — retrospective one-machine cost brief from collected data.
-2. **Flight Recorder / Deep Observe** — **backlog** (incident capture). Distinct from **fleet snapshots** (30s util history).
-3. **App analysis requires approval** — never silent auto-track.
-4. **Flood** — gated nav for modelling team (config: `AdminEmails` ∪ `FloodTeamEmails`).
+1. **Socratize** = retrospective interrogation of *already collected* data for **one machine**.
+2. **Flight Recorder / Deep Observe** = future high-cardinality *incident* capture — **backlog / not built**. Distinct from shipped **always-on fleet sampling** + Flood hub analytics (30s snapshots). See [docs/BACKLOG.md](docs/BACKLOG.md).
+3. **App analysis requires approval** — never silently auto-track.
+4. **No scraping HP/Dell** for warranty.
+5. **Hardware cost** is the primary Cost-page story; app license $/yr lives on Utilization.
+6. **Flood** — gated nav for the modelling team (config: `AdminEmails` ∪ `FloodTeamEmails`). Enrollment gates TUFLOW control and Flood analytics, not estate-wide sampling.
 
 ---
 
 ## Suggested next steps
 
-1. Redeploy API + refresh client pack on modelling hosts; verify Fleet → Live and Flood hub after agent v3+.
-2. Enroll TUFLOW machines on **Flood → Enrollment** before using TUFLOW Runs.
-3. Configure Remote Access Groups + Staff Access Negotiate for production staff pool.
+1. Redeploy API + refresh the client pack on modelling hosts; verify Fleet → All computers, Fleet → Live, Client version, and Flood hub after agent v3+.
+2. Enroll modelling hosts on **Flood → Enrollment** (`FleetDashboardMachines`) before TUFLOW Runs / Sims. Enrollment does **not** gate util sampling.
+3. Configure **Remote Access Groups** + Staff Access Windows Negotiate for the production staff pool (INSTALL.md).
 4. Tune Finance / Cost for Socratize hardware + license context.
-5. Backlog: Flight Recorder spike; Dell warranty API; CADFX comparison demo.
-6. Standalone disk tool: `tools/Heimdall.DiskUsage` — publish to `dist/Disk-Clean-Tool` (framework-dependent). See its README.
+5. Run `Inspect-SoeInstalledPrograms` on a golden image for program-list excludes.
+6. Backlog: Flight Recorder spike; Dell warranty API (if keys); CADFX demo with purchase cost, support hours, and Socratize.
+7. Standalone disk tool: `tools/Heimdall.DiskUsage` — publish to `dist/Disk-Clean-Tool` (framework-dependent). See its README.
 
 ---
 
